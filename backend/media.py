@@ -1,0 +1,717 @@
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from . import free_tts
+
+from PIL import Image
+
+from .models import Asset, Voice, uid
+from .storage import APP, StudioError, Waiting, fingerprint
+
+TRACKS = {
+    "narration": "A1",
+    "dialogue": "A2",
+    "ambience": "A3",
+    "sound-effects": "A4",
+    "music": "A5",
+    "overlays": "V2",
+    "effects": "V3",
+}
+FORMATS = {
+    ".wav": "wav",
+    ".mp3": "mp3",
+    ".flac": "flac",
+    ".ogg": "ogg",
+    ".m4a": "mov",
+    ".mp4": "mov",
+    ".mov": "mov",
+    ".mkv": "matroska",
+    ".aac": "aac",
+}
+
+
+def binary(name):
+    path = shutil.which(name)
+    if not path:
+        package = (
+            "FFmpeg"
+            if name in ("ffmpeg", "ffprobe")
+            else {"codex": "Codex CLI", "agy": "Antigravity CLI"}.get(name, name)
+        )
+        raise StudioError(f"Không tìm thấy {name}. Hãy cài {package} và thử lại.")
+    return path
+
+
+def probe(path):
+    if path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+        with Image.open(path) as im:
+            im.verify()
+        return "image", 0
+    fmt = FORMATS.get(path.suffix.lower())
+    if not fmt:
+        raise StudioError("Định dạng tài nguyên chưa được hỗ trợ.")
+    r = subprocess.run(
+        [
+            binary("ffprobe"),
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            fmt,
+            "-show_entries",
+            "stream=codec_type:format=duration",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        timeout=30,
+    )
+    if r.returncode:
+        raise StudioError("FFprobe không đọc được tệp đa phương tiện.")
+    d = json.loads(r.stdout)
+    kinds = [s["codec_type"] for s in d["streams"]]
+    if not set(kinds) & {"audio", "video"}:
+        raise StudioError("Tệp không có luồng âm thanh hoặc hình ảnh.")
+    return ("video" if "video" in kinds else "audio"), max(
+        1, round(float(d["format"]["duration"]) * 1000)
+    )
+
+
+def filehash(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def register(w, file, category, title, source, license="", existing=(), **kwargs):
+    kind, duration = probe(file)
+    if (
+        category
+        in ("narration", "dialogue", "music", "ambience", "sound-effects", "mixes")
+        and kind != "audio"
+    ):
+        raise StudioError("Hãy chọn tệp âm thanh cho rãnh này.")
+    if (
+        category
+        in (
+            "illustrations",
+            "characters",
+            "expressions",
+            "backgrounds",
+            "props",
+            "overlays",
+            "effects",
+            "thumbnails",
+        )
+        and kind == "audio"
+    ):
+        raise StudioError("Hãy chọn ảnh hoặc video.")
+    ident = uid()
+    directory = "audio" if kind == "audio" else "visual"
+    rel = (
+        f"{directory}/{category}/{ident}{file.suffix.lower()}"
+        if category != "exports"
+        else f"output/{ident}.mp4"
+    )
+    if kind == "image":
+        with Image.open(file) as im:
+            kwargs.setdefault("parameters", {}).update(
+                width=im.width, height=im.height, format=im.format
+            )
+    checksum = filehash(file)
+    reuse = next(
+        (
+            a
+            for a in existing
+            if a.sha256 == checksum
+            and a.category == category
+            and w.asset_path(a).is_file()
+            and filehash(w.asset_path(a)) == checksum
+        ),
+        None,
+    )
+    if reuse:
+        rel = reuse.path
+    else:
+        dest = w.path(rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(file, dest)
+    return Asset(
+        id=ident,
+        title=title,
+        path=rel,
+        category=category,
+        kind=kind,
+        duration_ms=duration,
+        sha256=checksum,
+        source=source,
+        license=license,
+        **kwargs,
+    )
+
+
+def dependencies(c):
+    values = {"render-settings": fingerprint(c.render)}
+    for profile in c.characters + c.backgrounds:
+        values["profile:" + profile.id] = fingerprint(profile)
+        values["profile-traits:" + profile.id] = fingerprint(
+            profile.model_dump(exclude={"references"})
+        )
+    for cid, ch in c.chapters.items():
+        values["timeline:" + cid] = fingerprint(ch.timeline)
+        values["style:" + cid] = (
+            fingerprint(
+                [ch.style or c.metadata.visual_style, c.metadata.visual_quality]
+            )
+            if c.metadata.visual_quality
+            else fingerprint(ch.style or c.metadata.visual_style)
+        )
+        for shot in ch.storyboard:
+            values[f"shot:{cid}:{shot.id}"] = fingerprint(
+                [shot.description, shot.prompt]
+            )
+        for s in ch.segments:
+            values[f"visual:{cid}:{s.id}"] = values["visual:" + s.id] = fingerprint(
+                [
+                    s.visual_cues,
+                    s.manuscript,
+                    s.time,
+                    s.weather,
+                    s.characters,
+                    s.backgrounds,
+                ]
+            )
+            for l in s.lines:
+                values[f"line:{cid}:{l.id}"] = values["line:" + l.id] = fingerprint(
+                    [l.text, l.speaker, l.kind, l.emotion]
+                )
+                values["voice:" + l.speaker] = fingerprint(
+                    c.voices.get(l.speaker, Voice())
+                )
+    for a in c.assets:
+        values["asset:" + a.id] = a.sha256
+    return values
+
+
+def timing_hash(c, cid):
+    ch = c.chapters[cid]
+    latest = {
+        a.line_id: (a.id, a.duration_ms)
+        for a in c.assets
+        if a.line_id and a.chapter_id == cid
+    }
+    return fingerprint(
+        [
+            (l.id, l.text, l.pause_ms, latest.get(l.id))
+            for s in ch.segments
+            for l in s.lines
+        ]
+    )
+
+
+def stale(a, current):
+    return any(current.get(k) != v for k, v in a.deps.items())
+
+
+def piper_models():
+    directory = os.environ.get("STORY_STUDIO_PIPER_DIR", "")
+    if not directory or not Path(directory).is_absolute() or not shutil.which("piper"):
+        return {}
+    root = Path(directory).resolve()
+    return {
+        p.stem: p
+        for p in root.glob("*.onnx")
+        if not p.is_symlink()
+        and p.is_file()
+        and p.with_suffix(".onnx.json").is_file()
+        and not p.with_suffix(".onnx.json").is_symlink()
+    }
+
+
+def capabilities():
+    return {
+        "tts": [free_tts.MODEL] if free_tts.configured() else [],
+        "image": [],
+        "piper": bool(piper_models()),
+        "piper_voices": list(piper_models()),
+        "free_tts": free_tts.configured(),
+        "policy": "free_only",
+        "google": (
+            "Đã cấu hình. Kiểm tra thanh toán trước từng lời đọc."
+            if free_tts.configured()
+            else "Chờ khóa của dự án miễn phí và gcloud. Các API trả phí bị khóa."
+        ),
+    }
+
+
+def piper_speech(job, path, text, voice):
+    model = piper_models().get(voice.name)
+    if not model:
+        raise Waiting("Chờ gán tên giọng Piper đã cài cho người nói.")
+    if job.process(
+        [
+            binary("piper"),
+            "-m",
+            str(model),
+            "-f",
+            str(path),
+            "--length-scale",
+            str(1 / voice.speed),
+        ],
+        stdin=text,
+    ):
+        raise StudioError("Piper chưa tạo được tệp lời đọc.")
+
+
+def local_speech(job, path, text, language, voice):
+    locale = {
+        "Tiếng Việt": "vi",
+        "English": "en",
+        "Français": "fr",
+        "日本語": "ja",
+        "中文": "cmn",
+    }.get(language, language)
+    data = dict(
+        text=text,
+        language=locale,
+        speed=voice.speed,
+        pitch=40 + sum(map(ord, voice.name)) % 30,
+    )
+    words = []
+    if job.process(
+        [sys.executable, "-m", "backend.speech", str(path)],
+        cwd=APP,
+        stdin=json.dumps(data),
+        line=lambda line: (
+            words.extend(json.loads(line)) if line.startswith("[{") else None
+        ),
+    ):
+        raise StudioError(
+            "Không thể tạo giọng đọc cục bộ. Kiểm tra thư viện eSpeak và ngôn ngữ."
+        )
+
+    return {"source": "espeak", "script": fingerprint(text), "words": words}
+
+
+def voice_sample(job, req):
+    w = job.w
+    p, c, _ = w.load()
+    speaker = req.get("profile_id") or "narrator"
+    voice = c.voices.get(speaker, Voice())
+    chapter = c.chapters[req["chapter_id"]]
+    line = next(
+        (l.text for seg in chapter.segments for l in seg.lines if l.speaker == speaker),
+        None,
+    )
+    if not line and p.language != "Tiếng Việt":
+        raise StudioError("Hãy thêm một lời đọc bằng ngôn ngữ dự án để thử giọng.")
+    cache = w.path(".studio/cache/" + uid() + ".wav")
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        local_speech(
+            job,
+            cache,
+            (line or "Đây là giọng đọc thử cho câu chuyện của bạn.")[:220],
+            p.language,
+            voice,
+        )
+        job.check()
+        a = register(
+            w,
+            cache,
+            "narration",
+            "Giọng thử · " + voice.name,
+            "local",
+            chapter_id=req["chapter_id"],
+            parameters={"preview_speaker": speaker},
+        )
+        w.mutate(lambda p, c: c.assets.append(a))
+        return {"asset_id": a.id}
+    finally:
+        cache.unlink(missing_ok=True)
+
+
+def selected(p, c, req):
+    ids = req.get("chapter_ids") or [req["chapter_id"]]
+    for cid in ids:
+        if cid not in c.chapters:
+            raise StudioError("Không tìm thấy chương đã chọn.")
+        for s in c.chapters[cid].segments:
+            if req.get("segment_id") and req["segment_id"] != s.id:
+                continue
+            if req.get("stage") and req["stage"] != s.stage:
+                continue
+            yield cid, s
+
+
+def generate(job, req):
+    w = job.w
+    p, c, _ = w.load()
+    mode = req["media"]
+    provider = req["provider"]
+    current = dependencies(c)
+    if provider == "google":
+        raise StudioError("API trả phí bị khóa. Chưa xác nhận được gói miễn phí.")
+    elif (
+        (provider == "codex" and mode != "image")
+        or provider not in ("local", "mock", "piper", "free-tts", "codex")
+        or (provider in ("local", "piper", "free-tts") and mode != "tts")
+    ):
+        raise StudioError("Nhà cung cấp không tương thích.")
+    work = [
+        (cid, s, l)
+        for cid, s in selected(p, c, req)
+        for l in (s.lines if mode == "tts" else [None])
+        if not req.get("line_id") or l and l.id == req["line_id"]
+    ]
+    if not work:
+        raise StudioError("Chưa có phân đoạn hoặc lời đọc phù hợp.")
+    shot = None
+    if req.get("shot_id"):
+        shot = next(
+            (
+                shot
+                for shot in c.chapters[req["chapter_id"]].storyboard
+                if shot.id == req["shot_id"]
+            ),
+            None,
+        )
+        if not shot:
+            raise StudioError("Không tìm thấy cảnh quay đã chọn.")
+        work = [
+            row
+            for row in work
+            if row[1].id == shot.segment_id and row[0] == req["chapter_id"]
+        ]
+    profile = next(
+        (x for x in c.characters + c.backgrounds if x.id == req.get("profile_id")), None
+    )
+    if req.get("profile_id") and not profile:
+        raise StudioError("Không tìm thấy hồ sơ tham chiếu.")
+    if mode == "image" and profile:
+        work = work[:1]
+    if not work:
+        raise StudioError("Không tìm thấy phân đoạn của cảnh quay.")
+    made = []
+    assets = c.assets[:]
+    for i, (cid, s, l) in enumerate(work):
+        job.update(f"{s.title} · {i + 1}/{len(work)}", i * 100 / len(work))
+        keys = (
+            [f"line:{cid}:{l.id}", "voice:" + l.speaker]
+            if l
+            else [
+                f"visual:{cid}:{s.id}",
+                "style:" + cid,
+                *["profile-traits:" + k for k in s.characters + s.backgrounds],
+            ]
+        )
+        if shot:
+            keys.append(f"shot:{cid}:{shot.id}")
+        if profile:
+            keys.append("profile-traits:" + profile.id)
+        references = list(req.get("reference_ids", []))
+        if not l and not profile:
+            for referenced in c.characters + c.backgrounds:
+                if referenced.id in s.characters + s.backgrounds:
+                    references.extend(referenced.references[-1:])
+        references = list(dict.fromkeys(references))[:4]
+        keys.extend("asset:" + aid for aid in references)
+        deps = {k: current[k] for k in keys if k in current}
+        old = next(
+            (
+                a
+                for a in reversed(assets)
+                if a.chapter_id == cid
+                and a.segment_id == s.id
+                and (
+                    (l and a.line_id == l.id)
+                    or (
+                        not l
+                        and a.category == req.get("category", "illustrations")
+                        and a.parameters.get("shot_id", "") == (shot.id if shot else "")
+                        and a.parameters.get("profile_id", "")
+                        == (profile.id if profile else "")
+                    )
+                )
+            ),
+            None,
+        )
+        if (
+            not l
+            and not req.get("force")
+            and not req.get("prompt")
+            and not req.get("reference_ids")
+        ):
+            if profile:
+                assigned = [
+                    a.id
+                    for a in assets
+                    if a.id in profile.references
+                    and a.category == req.get("category", "illustrations")
+                ][-1:]
+            elif shot:
+                assigned = [shot.asset_id]
+            elif req.get("category", "illustrations") == "illustrations":
+                assigned = [
+                    sh.asset_id
+                    for sh in c.chapters[cid].storyboard
+                    if sh.segment_id == s.id
+                ]
+            else:
+                assigned = []
+            accepted = {
+                a.id: a
+                for a in assets
+                if a.kind == "image" and (provider == "mock" or a.source != "mock")
+            }
+            if assigned and all(
+                aid in accepted
+                and not stale(accepted[aid], current)
+                and w.asset_path(accepted[aid]).is_file()
+                and filehash(w.asset_path(accepted[aid])) == accepted[aid].sha256
+                for aid in set(assigned)
+            ):
+                continue
+        cache = w.path(".studio/cache/" + uid() + (".wav" if l else ".png"))
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            voice = c.voices.get(l.speaker, Voice()) if l else None
+            if l:
+                prompt = f"Speak in {p.language}. Delivery: {voice.style}. Emotion: {l.emotion}. Read this text exactly:\n{l.text}"
+                category = l.kind
+                title = l.text[:60]
+            else:
+                prompt = (
+                    req.get("prompt")
+                    or (shot.prompt if shot else "")
+                    or ". ".join(
+                        filter(
+                            None,
+                            [
+                                c.chapters[cid].style or c.metadata.visual_style,
+                                c.metadata.visual_quality,
+                                s.visual_cues,
+                                s.manuscript[:1200],
+                                *[
+                                    x.name + " " + str(x.traits)
+                                    for x in c.characters + c.backgrounds
+                                    if x.id in s.characters + s.backgrounds
+                                ],
+                            ],
+                        )
+                    )
+                )
+                category = req.get("category", "illustrations")
+                title = shot.description if shot else s.title
+                if profile:
+                    title = profile.name
+                    prompt = (
+                        "Create a "
+                        + category
+                        + " reference. "
+                        + profile.name
+                        + ". "
+                        + json.dumps(profile.traits, ensure_ascii=False)
+                        + ". "
+                        + prompt
+                    )
+            metadata = {}
+            alignment = {}
+            signature = ""
+            if l:
+                model = piper_models().get(voice.name) if provider == "piper" else None
+                signature = fingerprint(
+                    [
+                        provider,
+                        free_tts.MODEL if provider == "free-tts" else "",
+                        model.stat().st_mtime_ns if model else None,
+                        p.language,
+                        l.text,
+                        l.emotion,
+                        voice.model_dump(),
+                    ]
+                )
+            if (
+                old
+                and not req.get("force")
+                and not stale(old, current)
+                and w.asset_path(old).is_file()
+                and filehash(w.asset_path(old)) == old.sha256
+            ):
+                if old.source in ("import", "flow"):
+                    continue
+                same_request = (
+                    old.source == provider
+                    and old.parameters.get("prompt") == prompt
+                    and references == old.parameters.get("references", [])
+                )
+                if same_request and (
+                    not l or old.parameters.get("speech_key", signature) == signature
+                ):
+                    continue
+            if l:
+                reusable = next(
+                    (
+                        a
+                        for a in reversed(assets)
+                        if a.parameters.get("speech_key") == signature
+                        and w.asset_path(a).is_file()
+                    ),
+                    None,
+                )
+                if (
+                    reusable
+                    and not req.get("force")
+                    and filehash(w.asset_path(reusable)) == reusable.sha256
+                ):
+                    a = reusable.model_copy(
+                        deep=True,
+                        update=dict(
+                            id=uid(),
+                            chapter_id=cid,
+                            segment_id=s.id,
+                            line_id=l.id,
+                            deps=deps,
+                            title=title,
+                            category=category,
+                        ),
+                    )
+                    a.parameters["supersedes"] = old.id if old else ""
+                    w.mutate(lambda p, c: c.assets.append(a))
+                    assets.append(a)
+                    made.append(a.id)
+                    continue
+                if provider == "free-tts":
+                    free_tts.synthesize(cache, prompt, voice.name)
+                elif provider == "piper":
+                    piper_speech(job, cache, l.text, voice)
+                else:
+                    alignment = local_speech(job, cache, l.text, p.language, voice)
+            elif provider == "codex":
+                from . import native
+
+                refs = [
+                    a
+                    for aid in references
+                    for a in assets
+                    if a.id == aid and a.kind == "image"
+                ]
+                if len(refs) != len(references):
+                    raise StudioError("Ảnh tham chiếu không hợp lệ.")
+                key = fingerprint(
+                    [
+                        cid,
+                        s.id,
+                        shot.id if shot else "",
+                        profile.id if profile else "",
+                        category,
+                    ]
+                )
+
+                def reserve(project, content):
+                    book = content.production
+                    count = sum(book.native_attempts.values()) + sum(
+                        r["target"][-1] == "image" for r in book.requests
+                    )
+                    if (
+                        count >= book.limits["images"]
+                        or book.native_attempts.get(key, 0) >= book.limits["attempts"]
+                    ):
+                        raise Waiting("Đã đạt hạn mức ảnh hoặc số lần thử của dự án.")
+                    book.native_attempts[key] = book.native_attempts.get(key, 0) + 1
+
+                native.check_quota(native.subscription_limits())
+                w.mutate(reserve)
+                metadata = native.image(
+                    job, cache, prompt, [w.asset_path(a) for a in refs]
+                )
+            else:
+                with Image.open(APP / "frontend/public/art/corridor.webp") as im:
+                    width, height = im.size
+                    left = round((width - height * 16 / 9) * (i % 4) / 3)
+                    im.crop((left, 0, left + round(height * 16 / 9), height)).resize(
+                        (1280, 720)
+                    ).save(cache)
+            job.check()
+            a = register(
+                w,
+                cache,
+                category,
+                title,
+                provider,
+                chapter_id=cid,
+                segment_id=s.id,
+                line_id=l.id if l else "",
+                deps=deps,
+                parameters={
+                    "model": req.get("model", ""),
+                    "prompt": prompt,
+                    "version": 1,
+                    **metadata,
+                    **({"alignment": alignment, "speech_key": signature} if l else {}),
+                    "references": references,
+                    "supersedes": old.id if old else "",
+                    "shot_id": shot.id if shot else "",
+                    "profile_id": profile.id if profile else "",
+                },
+            )
+
+            def attach(project, content):
+                content.assets.append(a)
+                if profile:
+                    attached = next(
+                        (
+                            x
+                            for x in content.characters + content.backgrounds
+                            if x.id == profile.id
+                        ),
+                        None,
+                    )
+                    if attached:
+                        attached.references.append(a.id)
+                if shot:
+                    attached = next(
+                        (
+                            x
+                            for x in content.chapters[cid].storyboard
+                            if x.id == shot.id
+                        ),
+                        None,
+                    )
+                    if attached:
+                        attached.asset_id = a.id
+                    for clip in content.chapters[cid].timeline.clips:
+                        if clip.shot_id == shot.id:
+                            clip.asset_id = a.id
+                if old and not shot:
+                    for clip in content.chapters[cid].timeline.clips:
+                        if (
+                            clip.asset_id == old.id
+                            and clip.segment_id == s.id
+                            and (not l or clip.line_id == l.id)
+                        ):
+                            clip.asset_id = a.id
+                    for other_shot in content.chapters[cid].storyboard:
+                        if (
+                            other_shot.asset_id == old.id
+                            and other_shot.segment_id == s.id
+                        ):
+                            other_shot.asset_id = a.id
+
+            w.mutate(attach)
+            assets.append(a)
+            made.append(a.id)
+        finally:
+            cache.unlink(missing_ok=True)
+    return {"assets": made}
+
+
+def obsolete(c):
+    used = {cl.asset_id for ch in c.chapters.values() for cl in ch.timeline.clips}
+    used.update(sh.asset_id for ch in c.chapters.values() for sh in ch.storyboard)
+    return {a.parameters.get("supersedes") for a in c.assets} - used

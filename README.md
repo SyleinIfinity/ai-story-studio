@@ -1,0 +1,122 @@
+# AI Story Studio
+
+A Vietnamese, local-first desktop workspace for writing stories, directing audio and rendering illustrated videos. The three studios share one portable project directory. Manuscripts, production scripts, original media, editable timelines and renders remain accessible after you close the app.
+
+## Implementation status
+
+The three studios support a complete local workflow from a Vietnamese manuscript to an editable project and a rendered MP4. Codex and Antigravity (`agy`) have completed live text and session checks. Codex has also produced reference-guided artwork. Flow uses a manual generation and import workflow with project credit limits. Paid API generation is blocked.
+
+For code reviews, start with the verified provider capabilities, test coverage, known limitations and next priorities in [PROJECT_STATUS.md](PROJECT_STATUS.md).
+
+## Install and launch
+
+The tested configuration is Arch Linux, Python 3.12, Node.js 26, Chromium, Zenity and FFmpeg 9.1. Building the frontend requires Node.js 22.12+ or 24+. Use a desktop session to display the native folder picker. FFmpeg and FFprobe must both be on PATH. The software renderer uses libx264, AAC, libass, zoompan, amix, sidechaincompress and loudnorm.
+
+On Arch Linux, from the application source directory:
+
+```sh
+sudo pacman -S --needed uv nodejs npm ffmpeg zenity chromium
+./scripts/setup.sh
+./launch.sh
+```
+
+The setup script installs a Python environment and builds the bundled frontend. Network access is needed during installation. Subsequent local editing, speech synthesis, media imports and rendering can run offline. The launcher opens Chromium in app mode when available and falls back to the default browser. Close the launcher with Ctrl+C to stop its backend.
+
+On Windows, install Python 3.12 with Tcl/Tk, Node.js with npm, a browser and a full FFmpeg build on PATH. From PowerShell:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+.\launch.bat
+```
+
+Windows packaging, file dialogs, CLI login and media output still need on-device acceptance testing. On Linux, use Zenity or a Python installation with working Tk. The local speech engine is supplied by espeakng-loader.
+
+## Open a workspace
+
+1. Choose **Tạo dự án mới**, select an empty local directory, enter a title, choose OneShot or Series and a language. Select the subdirectory checkbox to create a named child inside a nonempty directory.
+2. **Mở dự án** validates an existing workspace. The welcome screen also lists recently opened roots and their timestamps. The app starts without creating a project.
+3. In **Sáng tác truyện**, import a licensed UTF-8 TXT/Markdown manuscript, write manually or review an agent proposal. Narration and dialogue are independently editable under **Phân đoạn**. Create Series chapters in the project explorer.
+4. In **Tạo âm thanh**, assign voices, audition local speech and generate lines. Under **Thư viện tài nguyên**, import narration, dialogue, ambience, effects and music. Link imported speech to its production line, or place a file directly on a track. **Dựng rãnh âm** measures speech timing and creates captions.
+5. In **Tạo video**, generate or import illustrations. Select an existing shot to generate its image individually. Reference images can be assigned to a character or location profile. **Dựng timeline** fits storyboard shots to the measured audio. A scene needs a visual asset and each scripted line needs recorded or synthesized speech.
+6. Select a clip in **Timeline** to edit placement, source trim, speed, gain, fades, camera motion, scale and visibility as applicable. Set resolution, FPS and CRF under **Kết xuất**. Render a shot, segment, chapter, selected chapters or the complete story. Output files receive unique names. Open the result in the asset library or the operating system file manager.
+7. Ctrl+S and Ctrl+Shift+S save the workspace. The **Chỉnh sửa** menu offers version recovery. External edits cause a conflict when a local draft is dirty. Reloading discards the local draft only after confirmation. If opening a damaged project fails and snapshots exist, the app offers a choice of recovery versions.
+
+After changing dialogue, regenerate the affected line, then rebuild timing. **Tạo lại cả tài nguyên còn hiệu lực** explicitly regenerates the selected scope. Prior media files remain available. Render again directly for changes limited to the timeline or encoding settings.
+
+## Agents and free-only operation
+
+Start Codex with `codex login` (ChatGPT authentication). Start the official `agy` CLI and sign in with a personal Google account. In **Kết nối AI Agent**, check the connection and save the preferred agent. Local disconnect leaves the shared account signed in. Logout needs confirmation. Existing Gemini CLI session records remain readable. Start a new Antigravity session to continue from project files. [Codex CLI](https://developers.openai.com/codex/noninteractive/) · [Antigravity CLI](https://antigravity.google/docs/cli/reference/)
+
+Codex 0.174.0 uses JSONL and workspace-bound thread IDs. Before production the app reads the official App Server account limits. It pauses on unknown or exhausted quota and on accounts where additional credits can be spent. The image adapter accepts reference images, verifies the PNG in the new thread's artifact directory and copies it into the project. Terminal, plugins and web tools are disabled. Antigravity 1.5.25 uses `agy usage --json`, schema-constrained headless events and explicit conversation IDs. Per-session settings turn off credit overages, the Gemini API-key provider and filesystem/command tools. Neither adapter changes account-wide billing. [Codex App Server](https://developers.openai.com/codex/app-server/) · [Antigravity headless mode](https://antigravity.google/docs/cli/headless/) · [Antigravity account limits](https://antigravity.google/docs/plans/)
+
+Each project keeps independent story, audio, visual and review sessions. The assistant sends bounded project context and a role-specific output schema. When the previous turn reports 32,000 or more input tokens, the next turn starts a fresh session from project files. Production can reuse assets and resume valid sessions. Local editing, mixing, subtitles, timing and rendering use no agent. Test fixtures require the explicitly selected **Mô phỏng kiểm thử** agent in the application.
+
+## Google Flow
+
+Open **Tạo video → Tạo hình ảnh → Google Flow**. Select a chapter, segment, shot or profile and an image or video. Review project allowances, names, references, estimated credits per output and maximum attempts. Prepare the batch, copy its prompts, open Flow and download the outputs yourself. **Nhận tệp tải về** verifies the media, copies it and attaches it to the selected target. Rejection still counts as an attempt. Enter the actual charge if known. A blank charge retains the estimate. The project budget and optional manually entered account balance are local records. Refunds and spending in other applications require reconciliation. Asset IDs, estimates and results travel with the workspace.
+
+Public documentation reviewed on 8 December 2026 describes browser generation and download. No official remote Flow API/CLI/MCP using personal plan credits was identified. The Google Flow Agent runs inside Flow. Third-party browser-session and private-endpoint bridges are excluded. Use image references, choose the aspect ratio and check the price displayed in Flow before each batch. [Flow Agent](https://support.google.com/labs/answer/17093911) · [Video creation](https://support.google.com/flow/answer/16353334) · [Asset downloads](https://support.google.com/flow/answer/16935308)
+
+On the review date Google listed 50 daily Flow credits and 1,000 additional monthly credits for Pro. Direct image generation used daily model limits, with up to 100 Nano Banana Pro images and a shared limit of up to 1,000 across Nano Banana 2.1 and 2 Lite. Omni Flash 1.2 video up to ten seconds cost 1 credit/s at 360p or 3/s at 720p. Veo 3.1 Lite listed 10 credits per standard Pro output. Prices, region, aspect ratios and limits depend on the selected feature. Studio does not use these example numbers as a price schedule. [Image limits](https://support.google.com/flow/answer/16729550) · [Credit rules](https://support.google.com/flow/answer/16526234)
+
+## Speech, libraries and subtitles
+
+- **eSpeak NG** runs offline and reports word positions during synthesis. The manifest stores word starts and script offsets. Voice mappings are persistent, and matching speech can share original files.
+- **Piper** is optional. Supply a local `piper` executable and set `STORY_STUDIO_PIPER_DIR` to an absolute folder with paired `.onnx` and `.onnx.json` files. Choose the model filename stem for each voice. The Vietnamese VAIS1000 medium voice is about 63 MB plus the CPU runtime. The dataset carries attribution obligations. Audition names, tone and dialect before production. No voice weights are bundled. [Vietnamese voice and model card](https://huggingface.co/rhasspy/piper-voices/tree/main/vi/vi_VN/vais1000/medium)
+- **Gemini TTS Free Tier** uses standard, single-utterance Gemini 3.8 Flash TTS. Google lists free standard input/output and supports Vietnamese, multiple voices and expressive directions. Quotas are specific to the AI Studio project. For optional use, inject `STORY_STUDIO_FREE_TTS_KEY` for an unbilled project and authenticate `gcloud` with permission to look up that key and read its project's billing status. Each synthesis checks the key's project and requires explicit disabled billing with no linked billing account. A failed read, free quota exhaustion or missing configuration stops the request. No batch API, billing setup or retry to another provider is implemented. The client accepts PCM audio and stores WAV. Free-tier data use and commercial-use conditions are subject to Google's terms. [Pricing](https://ai.google.dev/gemini-api/docs/pricing) · [Speech](https://ai.google.dev/gemini-api/docs/speech-generation) · [Rate limits](https://ai.google.dev/gemini-api/docs/rate-limits) · [Terms](https://ai.google.dev/gemini-api/terms) · [Key lookup](https://cloud.google.com/api-keys/docs/reference/rest/v2/keys/lookupKey) · [Billing status](https://cloud.google.com/billing/docs/reference/rest/v1/projects/getBillingInfo)
+- **Local libraries** are configured in **Thư viện tài nguyên → Thư viện trên máy**. Import individual authorized images, clips, ambience, sound effects and music, record their source/license and place them on tracks. The library root stays in application settings. The project contains its own copies. The browser lists up to 2,000 files.
+- **Faster-Whisper** is optional for recorded/imported audio. Install its Python package in the app environment separately, supply an existing multilingual CTranslate2 model directory via `STORY_STUDIO_WHISPER_MODEL`, then select a subtitle clip and **Căn lại bằng Faster-Whisper**. Rebuild audio timing after alignment. CPU int8 is used, with local files only. A multilingual small model is approximately 0.5 GB plus runtime and working memory. Recognition is matched to the original script and mismatches are flagged. No words are replaced in the manuscript. [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper) · [Multilingual model](https://huggingface.co/Systran/faster-whisper-small)
+- The timeline stores editable phrase captions. A render with subtitles also writes JSON, SRT and ASS. Measured eSpeak timing, offline ASR and estimated timing are labeled separately. Manual caption edits survive rebuilds for unchanged utterances. Two lines of around 42 characters and 17 characters/s are targets. Sub-200 ms accuracy has not been measured against human annotations.
+
+## Files and interoperability
+
+| Location | Contents |
+| --- | --- |
+| project.json | Schema version 1, project ID, title, language, ordered chapter IDs |
+| story/ | Markdown manuscripts, outline, segment and line IDs, character and background profiles, accepted story memory |
+| audio/ | Voice profiles, original recordings and imports, mixes, plan and audio timeline |
+| visual/ | Original generated and imported visual assets grouped by category |
+| editing/ | Storyboard, visual timeline, asset manifest, production requests and allowances, render settings, JSON/SRT/ASS captions and OTIO exports |
+| output/ | Timestamp-independent unique MP4 exports |
+| .studio/ | Editor state, job records, render logs, non-secret session references, recovery journal and snapshots |
+
+Series use chapter ID directories under story, audio and editing. Shared media carry chapter and segment IDs. Time is represented in integer milliseconds. The Pydantic models in `backend/models.py` define the document format. The asset manifest records relative paths, SHA-256 hashes, duration, source, license, generation settings and dependencies. JSON and Markdown writes use temporary files, atomic replacement, a journal and file locks.
+
+Close the project before moving the entire folder. Reopen it in the new location. ZIP exports include editable files and original assets. Extract the ZIP before opening it. Application settings and recent paths use the OS application data directory (normally `~/.local/share/AIStoryStudio` on Linux). The launcher binds to 127.0.0.1 and exchanges a single-use URL fragment for a window key and an HttpOnly cookie. Sensitive routes validate the window key and reject foreign hosts and origins. Filesystem selection uses native-dialog grants.
+
+**Xuất OpenTimelineIO** writes relative media references, tracks, gaps and source ranges. Studio-specific effects, transforms, captions, clip gains and speed settings are included in clip metadata for inspection. The canonical format is the Studio JSON. Kdenlive documents native OTIO import/export since 25.04. Native Kdenlive playback equivalence and round-trip import into Studio have not been verified. Preserve the entire workspace when transferring a project. [Kdenlive interoperability](https://kdenlive.org/news/releases/25.04.0/)
+
+## Samples and verification
+
+The welcome screen can initialize either original Vietnamese sample in a folder you select. To create fully produced sample workspaces, use a new destination outside the source tree:
+
+```sh
+.venv/bin/python scripts/samples.py "$HOME/Documents/Story Studio demos" --render
+```
+
+The command creates a school horror OneShot and a two-chapter mystery Series, assigns voices, generates local audio, creates mock visuals, builds editable timelines and renders previews. Nonempty destination projects are refused.
+
+```sh
+uv pip install --python .venv/bin/python -r requirements-dev.txt
+npm --prefix frontend run build
+.venv/bin/python -m pytest -q
+```
+
+The Chromium test drives the production build and substitutes a temporary directory for the native folder picker. Other tests exercise file recovery, conflict detection, mock sessions, interruption, provider error handling, actual FFmpeg/FFprobe operations, targeted changes, OTIO parsing and portable project reopening. External account mutation and billable media requests are excluded from the automated suite.
+
+## Current limitations
+
+- The timeline editor uses clip selection and numerical properties. Previewing the actual composite or mix requires a preview render. Software H.264/AAC is the supported final encoder.
+- Sound effects, ambience and music come from local imports. Per-shot methods support static images, FFmpeg motion and imported AI clips.
+- The mock story fixtures are Vietnamese. Real agent instructions pass the chosen project language. Local eSpeak voices sound synthetic and voice/language coverage varies by platform.
+- Codex streams lifecycle events and completed message items. Antigravity streams step progress and structured results. There is no interactive grant for shell or external tools. The app reviews structured creative changes.
+- Quality checks combine structural checks, source-file checks, audio peak measurements and optional agent review. A model's continuity assessment still requires human review.
+- Render jobs build a single FFmpeg graph. Very long compilations can reach OS argument-length, memory or input-stream limits. GPU acceleration and incremental render caching are pending. Smaller chapter or segment scopes are available.
+- Cancelling an already submitted cloud request can stop local delivery while provider processing finishes. Unfinished local jobs are marked interrupted on reopening. A Flow batch only reserves a local estimate. The operator controls actual generations in Flow.
+
+## Acceptance results on Arch Linux
+
+The automated suite and live provider checks are reported separately in [PROJECT_STATUS.md](PROJECT_STATUS.md#production-and-verification). Sample inputs are bundled with the source. Generated workspaces, downloaded models, local credentials and rendered videos stay on the user's machine.

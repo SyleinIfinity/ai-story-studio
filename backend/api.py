@@ -1,0 +1,1018 @@
+import asyncio
+import os
+import secrets
+import shutil
+import subprocess
+import zipfile
+from pathlib import Path
+from threading import RLock
+from typing import Literal
+from urllib.parse import unquote
+
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from filelock import FileLock, Timeout
+from pydantic import Field, ValidationError
+
+from . import captions, flow, agents, media, story, tasks, timeline
+from .models import (
+    Category,
+    Chapter,
+    ChapterRef,
+    Content,
+    Id,
+    Metadata,
+    Model,
+    Project,
+    Proposal,
+    Provider,
+    Role,
+    uid,
+)
+from .storage import (
+    MEDIA_EXT,
+    APP,
+    Conflict,
+    StudioError,
+    Workspace,
+    atomic,
+    encode,
+    patch_prefs,
+    prefs,
+    read_json,
+    remember,
+    safe,
+)
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+ticket = secrets.token_urlsafe(32)
+cookie = secrets.token_urlsafe(32)
+window_key = secrets.token_urlsafe(32)
+workspace = None
+lease = None
+gate = RLock()
+workspace_requests = asyncio.Lock()
+grants = {}
+port = 8765
+
+
+def fail(msg, status=400):
+    return JSONResponse({"error": msg}, status_code=status)
+
+
+@app.middleware("http")
+async def boundary(req, call_next):
+    host = req.headers.get("host", "")
+    if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+        return fail("Địa chỉ máy chủ không hợp lệ.", 403)
+    if req.url.path.startswith("/api/"):
+        origin = req.headers.get("origin")
+        if (origin and origin != "http://" + host) or req.headers.get(
+            "sec-fetch-site"
+        ) == "cross-site":
+            return fail("Yêu cầu bên ngoài bị từ chối.", 403)
+        if req.url.path != "/api/connect" and not secrets.compare_digest(
+            req.cookies.get("studio", ""), cookie
+        ):
+            return fail("Hãy mở ứng dụng bằng trình khởi chạy tại máy.", 401)
+        if (
+            req.url.path != "/api/connect"
+            and not req.url.path.startswith("/api/work/media/")
+            and not secrets.compare_digest(
+                req.headers.get("x-studio-window", ""), window_key
+            )
+        ):
+            return fail("Hãy mở lại cửa sổ từ trình khởi chạy.", 403)
+        if req.method != "GET" and req.headers.get("x-studio") != "1":
+            return fail("Yêu cầu không hợp lệ.", 403)
+
+    async def dispatch():
+        if (
+            req.url.path.startswith("/api/work/")
+            and not req.url.path.startswith("/api/work/media/")
+            and workspace
+            and unquote(req.headers.get("x-workspace", "")) != str(workspace.root)
+        ):
+            return fail("Dự án đang mở đã thay đổi. Hãy tải lại.", 409)
+        return await call_next(req)
+
+    if req.url.path in (
+        "/api/create",
+        "/api/open",
+        "/api/repair",
+    ) or req.url.path.startswith("/api/work/"):
+        async with workspace_requests:
+            res = await dispatch()
+    else:
+        res = await dispatch()
+    res.headers["X-Content-Type-Options"] = "nosniff"
+    res.headers["Referrer-Policy"] = "no-referrer"
+    res.headers["X-Frame-Options"] = "DENY"
+    res.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+    )
+    if req.url.path.startswith("/api/"):
+        res.headers["Cache-Control"] = "no-store"
+    return res
+
+
+@app.exception_handler(StudioError)
+def known(req, e):
+    return fail(str(e), 409 if isinstance(e, Conflict) else 400)
+
+
+@app.exception_handler(RequestValidationError)
+@app.exception_handler(ValidationError)
+def invalid(req, e):
+    return fail(
+        "Dữ liệu không đúng cấu trúc. Kiểm tra trường "
+        + ".".join(map(str, e.errors()[0].get("loc", [])))
+        + ".",
+        422,
+    )
+
+
+@app.exception_handler(ValueError)
+def invalid_file(req, e):
+    return fail("Dữ liệu hoặc tệp JSON không hợp lệ.")
+
+
+@app.exception_handler(OSError)
+def io_error(req, e):
+    return fail(
+        "Không thể đọc hoặc ghi tệp. Kiểm tra đường dẫn, dung lượng và quyền truy cập."
+    )
+
+
+@app.exception_handler(Timeout)
+def locked(req, e):
+    return fail("Dự án đang được sử dụng. Hãy đóng cửa sổ khác rồi thử lại.", 409)
+
+
+@app.exception_handler(Exception)
+def unknown(req, e):
+    return fail(
+        "Có lỗi khi thực hiện thao tác. Vui lòng kiểm tra dữ liệu và thử lại.", 500
+    )
+
+
+class Connect(Model):
+    key: str
+
+
+@app.post("/api/connect")
+def connect(body: Connect):
+    global ticket
+    if not ticket or not secrets.compare_digest(body.key, ticket):
+        return fail("Liên kết khởi chạy đã hết hạn.", 403)
+    ticket = ""
+    res = JSONResponse({"ok": True, "window_key": window_key})
+    res.set_cookie("studio", cookie, httponly=True, samesite="strict")
+    return res
+
+
+def work():
+    if workspace is None:
+        raise StudioError("Hãy mở một dự án trước.")
+    return workspace
+
+
+def snapshot(w):
+    p, c, r = w.load()
+    deps = media.dependencies(c)
+    archived = media.obsolete(c)
+    return dict(
+        project=p,
+        content=c,
+        revision=r,
+        path=str(w.root),
+        state=w.local("status", {}),
+        sessions=w.local("agent-sessions", {}),
+        outdated=[
+            a.id for a in c.assets if a.id not in archived and media.stale(a, deps)
+        ],
+        missing=[a.id for a in c.assets if not w.asset_path(a).is_file()],
+    )
+
+
+def activate(w):
+    global workspace, lease
+    with gate:
+        if workspace and workspace.root == w.root:
+            return snapshot(workspace)
+        if workspace and any(j.w.root == workspace.root for j in tasks.active.values()):
+            raise StudioError("Hãy chờ hoặc hủy tác vụ trước khi đổi dự án.")
+        w.load()
+        new = FileLock(w.path(".studio/open.lock"), thread_local=False)
+        new.acquire(timeout=0)
+        try:
+            data = snapshot(w)
+            tasks.history(w, recover=True)
+            remember(w.root, data["project"])
+        except BaseException:
+            new.release()
+            raise
+        if lease:
+            lease.release()
+        workspace = w
+        lease = new
+        return data
+
+
+@app.get("/api/home")
+def home():
+    settings = prefs()
+    if settings.get("provider") == "gemini":
+        settings["provider"] = "agy"
+        settings["model"] = ""
+    return dict(
+        recent=settings.get("recent", []),
+        settings={
+            k: settings.get(k, v)
+            for k, v in {
+                "autosave": True,
+                "provider": "codex",
+                "model": "",
+            }.items()
+        },
+        agents={k: agents.inspect_agent(k) for k in ("codex", "agy", "mock")},
+        ffmpeg=bool(shutil.which("ffmpeg")),
+        ffprobe=bool(shutil.which("ffprobe")),
+        media_policy={
+            **media.capabilities(),
+            "whisper": bool(captions.whisper_model()),
+        },
+        open=snapshot(workspace) if workspace else None,
+    )
+
+
+class Options(Model):
+    autosave: bool = True
+    provider: Provider = "codex"
+    model: str = Field("", max_length=100)
+
+
+@app.post("/api/settings")
+def settings(body: Options):
+    patch_prefs(**body.model_dump())
+    return {"ok": True}
+
+
+def choose(kind):
+    title = {
+        "folder": "Chọn thư mục dự án",
+        "media": "Chọn tệp đa phương tiện",
+        "manuscript": "Chọn bản thảo",
+    }[kind]
+    if os.name == "posix" and shutil.which("zenity"):
+        args = ["zenity", "--file-selection", "--title", title]
+        if kind == "folder":
+            args.append("--directory")
+        proc = subprocess.run(args, capture_output=True, text=True)
+        if proc.returncode == 1:
+            return ""
+        if proc.returncode:
+            raise StudioError("Không thể mở hộp thoại chọn tệp của hệ điều hành.")
+        return proc.stdout.rstrip("\n")
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            return (
+                filedialog.askdirectory
+                if kind == "folder"
+                else filedialog.askopenfilename
+            )(parent=root, title=title)
+        finally:
+            root.destroy()
+    except Exception:
+        raise StudioError("Hãy cài Zenity hoặc Tk để sử dụng hộp thoại hệ điều hành.")
+
+
+class Pick(Model):
+    kind: Literal["folder", "media", "manuscript"]
+
+
+@app.post("/api/pick")
+def picker(req: Pick):
+    path = choose(req.kind)
+    if not path:
+        return {}
+    key = uid()
+    grants[key] = (req.kind, Path(path).resolve())
+    return dict(grant=key, path=path)
+
+
+def granted(key, kind):
+    value = grants.get(key)
+    if not value or value[0] != kind:
+        raise StudioError("Hãy chọn lại bằng hộp thoại của hệ điều hành.")
+    return value[1]
+
+
+class Create(Model):
+    grant: str
+    title: str = Field(min_length=1, max_length=200)
+    kind: Literal["OneShot", "Series"] = "OneShot"
+    language: str = "Tiếng Việt"
+    metadata: Metadata = Field(default_factory=Metadata)
+    sample: bool = False
+    subfolder: bool = False
+
+
+@app.post("/api/create")
+def create(req: Create):
+    if tasks.active:
+        raise StudioError("Hãy chờ hoặc hủy tác vụ trước khi tạo dự án.")
+    dest = granted(req.grant, "folder")
+    if req.subfolder:
+        name = req.title.strip()
+        if not name or name in (".", "..") or any(ch in name for ch in '/\\:*?"<>|'):
+            raise StudioError("Tên thư mục con không hợp lệ.")
+        dest = safe(dest, name)
+        Workspace(dest)
+        dest.mkdir()
+    w = Workspace(dest)
+    w.create(req.title, req.kind, req.language, req.metadata)
+    if req.sample:
+        story.seed(w, req.kind)
+    return activate(w)
+
+
+class Open(Model):
+    grant: str = ""
+    recent: str = ""
+
+
+@app.post("/api/open")
+def open_project(req: Open):
+    if req.grant:
+        root = granted(req.grant, "folder")
+    elif req.recent in [r["path"] for r in prefs().get("recent", [])]:
+        root = Path(req.recent)
+    else:
+        raise StudioError("Hãy chọn thư mục dự án.")
+    w = Workspace(root)
+    try:
+        return activate(w)
+    except (ValidationError, ValueError, OSError, KeyError, TypeError):
+        if not w.path(".studio/versions").is_dir():
+            raise
+        versions = w.versions()
+        if not versions:
+            raise
+        key = uid()
+        grants[key] = ("repair", w.root)
+        return JSONResponse(
+            {
+                "repair": key,
+                "versions": versions,
+                "error": "Dữ liệu dự án bị lỗi. Chọn phiên bản đã lưu để phục hồi.",
+            },
+            status_code=422,
+        )
+
+
+@app.post("/api/work/close")
+def close():
+    global workspace, lease
+    with gate:
+        if tasks.active:
+            raise StudioError("Hãy chờ hoặc hủy tác vụ trước khi đóng.")
+        if lease:
+            lease.release()
+        workspace = None
+        lease = None
+    return {"ok": True}
+
+
+@app.get("/api/work/read")
+def read():
+    return snapshot(work())
+
+
+@app.get("/api/work/revision")
+def revision():
+    return {"revision": work().load()[2]}
+
+
+class Save(Model):
+    revision: str
+    project: Project
+    content: Content
+
+
+@app.post("/api/work/validate")
+def validate_content(body: Content):
+    return {"ok": True}
+
+
+@app.post("/api/work/save")
+def save(req: Save):
+    w = work()
+
+    def update(p, c):
+        if (
+            p.id != req.project.id
+            or p.kind != req.project.kind
+            or [r.id for r in p.chapters] != [r.id for r in req.project.chapters]
+            or set(req.content.chapters) != set(c.chapters)
+        ):
+            raise StudioError("Cấu trúc dự án không hợp lệ.")
+        if c.assets != req.content.assets or c.production != req.content.production:
+            raise StudioError("Hãy dùng chức năng nhập hoặc thay tài nguyên.")
+        p.title = req.project.title
+        p.language = req.project.language
+        p.chapters = req.project.chapters
+        for key in Content.model_fields:
+            if key not in ("assets", "production"):
+                setattr(c, key, getattr(req.content, key))
+
+    w.mutate(update, req.revision)
+    return snapshot(w)
+
+
+class View(Model):
+    chapter_id: Id
+    module: Literal["story", "audio", "visual"]
+    tab: str = ""
+    segment_id: str = ""
+
+
+@app.post("/api/work/view")
+def view(req: View):
+    work().set_local("status", req.model_dump())
+    return {"ok": True}
+
+
+class ChapterRequest(Model):
+    chapter_id: Id
+    revision: str
+    mode: Literal["story", "time", "hybrid"] = "story"
+    seconds: int = Field(25, ge=2, le=600)
+    title: str = "Chương mới"
+
+
+@app.post("/api/work/chapter/{action}")
+def chapter(
+    action: Literal["add", "segment", "build", "audio-build", "otio", "quality"],
+    req: ChapterRequest,
+):
+    w = work()
+
+    def update(p, c):
+        if req.chapter_id not in c.chapters:
+            raise StudioError("Không tìm thấy chương.")
+        if action == "add":
+            if p.kind != "Series":
+                raise StudioError("Chỉ dự án dài tập mới có nhiều chương.")
+            ref = ChapterRef(title=req.title)
+            p.chapters.append(ref)
+            c.chapters[ref.id] = Chapter()
+        elif action == "segment":
+            story.segment_text(c.chapters[req.chapter_id], req.mode, req.seconds)
+        else:
+            timeline.build(p, c, req.chapter_id, action == "audio-build")
+
+    if action == "quality":
+        return {"warnings": timeline.issues(w, w.load()[1], req.chapter_id)}
+    if action == "otio":
+        return timeline.export_otio(w, w.load()[1], req.chapter_id)
+    w.mutate(update, req.revision)
+    return snapshot(w)
+
+
+class LibraryChoice(Model):
+    grant: str
+
+
+@app.post("/api/work/library")
+def set_library(req: LibraryChoice):
+    directory = granted(req.grant, "folder")
+    if not directory.is_dir():
+        raise StudioError("Thư viện phải là một thư mục.")
+    patch_prefs(library=str(directory))
+    return library_catalog()
+
+
+@app.get("/api/work/library")
+def library_catalog():
+    value = prefs().get("library")
+    if not value or not Path(value).is_dir():
+        return {"files": []}
+    root = Path(value)
+    files = []
+    for directory, dirs, names in os.walk(root):
+        dirs[:] = [
+            d
+            for d in dirs
+            if not d.startswith(".") and not (Path(directory) / d).is_symlink()
+        ]
+        for name in names:
+            path = Path(directory) / name
+            if (
+                not path.is_symlink()
+                and path.suffix.lower() in MEDIA_EXT
+                and path.is_file()
+            ):
+                files.append(path.relative_to(root).as_posix())
+                if len(files) >= 2000:
+                    return {"files": sorted(files)}
+    return {"files": sorted(files)}
+
+
+class Import(Model):
+    grant: str = ""
+    library_file: str = ""
+    chapter_id: Id
+    revision: str
+    category: Category = "illustrations"
+    line_id: str = ""
+    segment_id: str = ""
+    replace: str = ""
+    license: str = ""
+
+
+@app.post("/api/work/import/{kind}")
+def import_file(kind: Literal["media", "manuscript"], req: Import):
+    w = work()
+    if req.library_file:
+        directory = prefs().get("library")
+        if (
+            kind != "media"
+            or not directory
+            or req.library_file not in library_catalog()["files"]
+        ):
+            raise StudioError("Tệp không thuộc thư viện đã chọn.")
+        file = safe(Path(directory), req.library_file)
+    else:
+        file = granted(req.grant, kind)
+
+    def update(p, c):
+        ch = c.chapters[req.chapter_id]
+        if kind == "manuscript":
+            if (
+                file.suffix.lower() not in (".txt", ".md")
+                or file.stat().st_size > 16_000_000
+            ):
+                raise StudioError("Hãy chọn bản thảo .md hoặc .txt dưới 16 MB.")
+            ch.manuscript = file.read_text("utf-8-sig")
+            return
+        a = media.register(
+            w,
+            file,
+            req.category,
+            file.name,
+            "import",
+            req.license,
+            existing=c.assets,
+            parameters={"original_name": file.name},
+            chapter_id=req.chapter_id,
+            segment_id=req.segment_id,
+            line_id=req.line_id,
+        )
+        current = media.dependencies(c)
+        if req.line_id:
+            line = next(
+                (l for s in ch.segments for l in s.lines if l.id == req.line_id), None
+            )
+            if not line:
+                raise StudioError("Không tìm thấy lời đọc đã chọn.")
+            key = f"line:{req.chapter_id}:{line.id}"
+            a.deps = {key: current[key]}
+        c.assets.append(a)
+        if req.replace:
+            a.parameters["supersedes"] = req.replace
+            for chapter in c.chapters.values():
+                for cl in chapter.timeline.clips:
+                    if cl.asset_id == req.replace:
+                        cl.asset_id = a.id
+                for sh in chapter.storyboard:
+                    if sh.asset_id == req.replace:
+                        sh.asset_id = a.id
+
+    w.mutate(update, req.revision)
+    return snapshot(w)
+
+
+class FlowLimits(Model):
+    revision: str
+    limits: flow.Limits
+    manual_balance: int | None = Field(None, ge=0, le=1000000)
+
+
+@app.post("/api/work/flow/limits")
+def flow_limits(body: FlowLimits):
+    w = work()
+
+    def change(p, c):
+        if body.limits.credits < flow.spent(c.production.requests):
+            raise StudioError("Hạn mức thấp hơn số tín dụng đã ghi nhận hoặc dự trù.")
+        c.production.limits = body.limits.model_dump()
+        if "manual_balance" in body.model_fields_set:
+            c.production.manual_balance = body.manual_balance
+            c.production.balance_baseline = flow.spent(
+                [r for r in c.production.requests if r["status"] != "pending"]
+            )
+
+    w.mutate(change, body.revision)
+    return snapshot(w)
+
+
+@app.post("/api/work/flow/quote")
+def flow_quote(body: flow.Batch):
+    w = work()
+    _, c, rev = w.load()
+    if rev != body.revision:
+        raise Conflict("Dự án đã thay đổi. Hãy tải lại trước khi lập dự toán.")
+    return flow.prepare(w, c, body, quote=True)
+
+
+@app.post("/api/work/flow/batch")
+def flow_batch(body: flow.Batch):
+    w = work()
+    w.mutate(lambda p, c: flow.prepare(w, c, body), body.revision)
+    return snapshot(w)
+
+
+class FlowResult(Model):
+    revision: str
+    grant: str = ""
+    rejected: bool = False
+    actual: int | None = Field(None, ge=0, le=100000)
+    license: str = ""
+
+
+@app.post("/api/work/flow/result/{ident}")
+def flow_result(ident: Id, body: FlowResult):
+    w = work()
+    if bool(body.grant) == body.rejected:
+        raise StudioError("Chọn tệp để nhận hoặc đánh dấu từ chối.")
+    file = granted(body.grant, "media") if body.grant else None
+    w.mutate(
+        lambda p, c: flow.settle(w, c, ident, body.actual, file, body.license),
+        body.revision,
+    )
+    return snapshot(w)
+
+
+@app.get("/api/work/media/{pid}/{aid}")
+def media_file(pid: Id, aid: Id):
+    w = work()
+    p, c, _ = w.load()
+    if p.id != pid:
+        raise StudioError("Dự án đã thay đổi.")
+    a = next((a for a in c.assets if a.id == aid), None)
+    if not a or not w.asset_path(a).is_file():
+        raise StudioError("Không tìm thấy tài nguyên.")
+    return FileResponse(w.asset_path(a))
+
+
+class Auth(Model):
+    confirmed: bool = False
+
+
+@app.post("/api/agent/{provider}/{action}")
+def agent(
+    provider: Provider,
+    action: Literal["login", "logout", "check", "disconnect"],
+    req: Auth,
+):
+    return agents.auth_action(provider, action, req.confirmed)
+
+
+@app.get("/api/models/{provider}")
+def models(provider: Provider):
+    return agents.model_catalog(provider)
+
+
+@app.post("/api/capabilities")
+def caps():
+    return media.capabilities()
+
+
+class SessionRequest(Model):
+    role: Role
+    provider: Provider
+    model: str = ""
+    reset: bool = False
+
+
+@app.post("/api/work/session")
+def session(req: SessionRequest):
+    return agents.session(work(), req.role, req.provider, req.model, req.reset)
+
+
+class TaskRequest(Model):
+    kind: Literal["agent", "media", "render", "voice-preview", "align"]
+    chapter_id: Id
+    chapter_ids: list[Id] = []
+    segment_id: str = ""
+    line_id: str = ""
+    stage: str = ""
+    shot_id: str = ""
+    provider: Literal[
+        "codex", "agy", "mock", "local", "google", "piper", "free-tts"
+    ] = "codex"
+    role: Role = "story"
+    model: str = Field("", max_length=120)
+    instruction: str = Field("", max_length=10000)
+    selection: str = Field("", max_length=12000)
+    media: Literal["image", "tts"] = "tts"
+    category: Category = "illustrations"
+    profile_id: str = ""
+    reference_ids: list[Id] = []
+    prompt: str = Field("", max_length=10000)
+    retry_of: str = ""
+    approved: bool = False
+    force: bool = False
+    preview: bool = False
+    mix: bool = False
+
+
+@app.post("/api/work/task")
+def task(req: TaskRequest):
+    w = work()
+    p, c, _ = w.load()
+    if req.chapter_id not in c.chapters or any(
+        i not in c.chapters for i in req.chapter_ids
+    ):
+        raise StudioError("Chương không tồn tại.")
+    if req.kind == "media" and req.provider == "google":
+        raise StudioError("Đã khóa API Google vì chưa xác minh được gói miễn phí.")
+    if (
+        req.kind in ("media", "agent")
+        and req.provider == "mock"
+        and prefs().get("provider") != "mock"
+    ):
+        raise StudioError("Hãy chọn Agent mô phỏng kiểm thử để dùng chế độ trình diễn.")
+    if req.kind == "agent" and req.provider not in ("codex", "agy", "mock"):
+        raise StudioError("Agent không hợp lệ.")
+    if req.retry_of:
+        rows = tasks.history(w)
+        prev = next((r for r in rows if r["id"] == req.retry_of), None)
+        if not prev or prev["status"] not in (
+            "failed",
+            "waiting",
+            "interrupted",
+            "cancelled",
+            "outdated",
+        ):
+            raise StudioError("Không thể thử lại tác vụ này.")
+        root = prev["params"].get("retry_of") or prev["id"]
+        if sum(r["params"].get("retry_of") == root for r in rows) >= 3:
+            raise StudioError("Đã thử lại ba lần. Hãy kiểm tra cấu hình.")
+        req.retry_of = root
+    params = req.model_dump()
+    fn = {
+        "align": captions.align,
+        "agent": agents.execute,
+        "media": media.generate,
+        "render": timeline.render,
+        "voice-preview": media.voice_sample,
+    }[req.kind]
+
+    def execute(job):
+        if req.kind == "agent" and req.provider == "codex":
+            from . import native
+
+            native.check_quota(native.subscription_limits())
+        return fn(job, params)
+
+    return {"id": tasks.start(w, req.kind, params, execute)}
+
+
+@app.get("/api/work/tasks")
+def task_history():
+    w = work()
+    rows = tasks.history(w)
+    if not rows:
+        return rows
+    _, content, _ = w.load()
+    deps = media.dependencies(content)
+    stale_ids = {
+        a.id
+        for a in content.assets
+        if media.stale(a, deps) or not w.asset_path(a).is_file()
+    }
+    for row in rows:
+        if row["kind"] not in ("render", "media") or row["status"] not in (
+            "completed",
+            "outdated",
+        ):
+            continue
+        result = row.get("result") or {}
+        products = result.get("assets") or [result.get("asset_id")]
+        status = "outdated" if stale_ids.intersection(products) else "completed"
+        if status != row["status"]:
+            row["status"] = status
+            row["message"] = (
+                "Dữ liệu nguồn đã thay đổi." if status == "outdated" else "Hoàn thành"
+            )
+            atomic(w.path(".studio/tasks/" + row["id"] + ".json"), encode(row))
+    return rows
+
+
+@app.post("/api/work/task/{tid}/cancel")
+def cancel(tid: Id):
+    job = tasks.active.get(tid)
+    if job and job.w.root == work().root:
+        job.cancel()
+    return {"ok": True}
+
+
+@app.get("/api/work/task/{tid}/log")
+def logs(tid: Id):
+    p = work().path(f".studio/logs/{tid}.log")
+    return {"log": p.read_text(errors="replace")[-16000:] if p.exists() else ""}
+
+
+class Accept(Model):
+    revision: str
+    proposal: Proposal
+
+
+@app.post("/api/work/task/{tid}/accept")
+def accept(tid: Id, req: Accept):
+    w = work()
+    task_path = w.path(f".studio/tasks/{tid}.json")
+    row = read_json(task_path)
+    result = row.get("result")
+    if row.get("review"):
+        raise Conflict("Đề xuất đã được xử lý.")
+    if not result or "proposal" not in result:
+        raise StudioError("Chưa có đề xuất để áp dụng.")
+    if result["revision"] != req.revision:
+        raise Conflict("Dự án đã thay đổi từ khi tạo đề xuất. Hãy tạo lại đề xuất.")
+    cid = result["chapter_id"]
+    value = req.proposal.model_copy(deep=True)
+
+    def apply(p, c):
+        selected = result.get("selection")
+        if selected and value.manuscript is not None:
+            old = c.chapters[cid].manuscript
+            if old.count(selected) != 1:
+                raise Conflict(
+                    "Đoạn được chọn không còn duy nhất. Hãy sửa trực tiếp trong bản thảo."
+                )
+            value.manuscript = old.replace(selected, value.manuscript, 1)
+        target = row["params"].get("segment_id")
+        if target and value.segments is not None:
+            if len(value.segments) != 1:
+                raise StudioError("Chỉ có thể thay một phân đoạn đã chọn.")
+            existing = c.chapters[cid].segments
+            index = next((i for i, s in enumerate(existing) if s.id == target), None)
+            if index is None:
+                raise StudioError("Phân đoạn được chọn đã thay đổi.")
+            value.segments[0].id = target
+            existing[index] = value.segments[0]
+            value.segments = None
+        if target and value.storyboard is not None:
+            if any(s.segment_id != target for s in value.storyboard):
+                raise StudioError("Cảnh quay tham chiếu sai phân đoạn.")
+            value.storyboard = [
+                s for s in c.chapters[cid].storyboard if s.segment_id != target
+            ] + value.storyboard
+        story.accept(p, c, cid, value)
+
+    w.mutate(apply, req.revision)
+    row["review"] = "accepted"
+    atomic(task_path, encode(row))
+    return snapshot(w)
+
+
+@app.post("/api/work/task/{tid}/reject")
+def reject(tid: Id):
+    w = work()
+    file = w.path(f".studio/tasks/{tid}.json")
+    with w.lock():
+        row = read_json(file)
+        if not (row.get("result") or {}).get("proposal") or row.get("review"):
+            raise StudioError("Không có đề xuất đang chờ duyệt.")
+        row["review"] = "rejected"
+        atomic(file, encode(row))
+    return {"ok": True}
+
+
+@app.post("/api/work/reveal")
+def reveal():
+    path = str(work().root)
+    if os.name == "nt":
+        os.startfile(path)
+    else:
+        subprocess.Popen(
+            ["open" if sys.platform == "darwin" else "xdg-open", path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return {"ok": True}
+
+
+class Copy(Model):
+    grant: str
+
+
+@app.post("/api/work/copy/{action}")
+def copy_project(action: Literal["duplicate", "export"], req: Copy):
+    w = work()
+    dest = granted(req.grant, "folder")
+    Workspace(dest)
+    if (
+        dest.is_relative_to(w.root)
+        or w.root.is_relative_to(dest)
+        and action == "duplicate"
+    ):
+        raise StudioError("Chọn thư mục bên ngoài dự án.")
+    if tasks.active:
+        raise StudioError("Hãy chờ hoàn thành tác vụ trước khi sao chép.")
+    with w.lock():
+        items = []
+        for f in w.root.rglob("*"):
+            rel = f.relative_to(w.root)
+            if rel.parts[:2] in ((".studio", "cache"),) or f.suffix == ".lock":
+                continue
+            if f.is_symlink():
+                raise StudioError(
+                    "Dự án chứa liên kết tượng trưng. Kiểm tra trước khi sao chép."
+                )
+            if f.is_file():
+                items.append(rel)
+        if action == "export":
+            filename = "story-studio-" + uid()[:8] + ".zip"
+            with zipfile.ZipFile(dest / filename, "x", zipfile.ZIP_DEFLATED) as z:
+                for r in items:
+                    z.write(w.path(r), str(r))
+            return {"path": str(dest / filename)}
+        if any(dest.iterdir()):
+            raise StudioError("Hãy chọn thư mục trống để nhân bản.")
+        for r in items:
+            atomic(safe(dest, r), w.path(r).read_bytes())
+    copy = Workspace(dest)
+
+    def rename(p, c):
+        p.id = uid()
+        p.title += " (bản sao)"
+
+    copy.mutate(rename)
+    copy.set_local("agent-sessions", {})
+    return activate(copy)
+
+
+class Repair(Model):
+    grant: str
+    version: Id
+
+
+@app.post("/api/repair")
+def repair(req: Repair):
+    w = Workspace(granted(req.grant, "repair"))
+    if tasks.active:
+        raise StudioError("Hãy chờ tác vụ hoàn tất.")
+    own = workspace is not None and workspace.root == w.root
+    repair_lease = (
+        None if own else FileLock(w.path(".studio/open.lock"), thread_local=False)
+    )
+    if repair_lease:
+        repair_lease.acquire(timeout=0)
+    try:
+        with w.lock():
+            w.restore(req.version)
+    finally:
+        if repair_lease:
+            repair_lease.release()
+    return activate(w)
+
+
+@app.get("/api/work/versions")
+def versions():
+    return work().versions()
+
+
+class Restore(Model):
+    revision: str
+
+
+@app.post("/api/work/restore/{vid}")
+def restore(vid: Id, req: Restore):
+    w = work()
+    sub = w.path(f".studio/versions/{vid}")
+    if not sub.is_dir():
+        raise StudioError("Không tìm thấy phiên bản.")
+    with w.lock():
+        p, c, r = w.load_unlocked()
+        if r != req.revision:
+            raise Conflict("Dự án đã thay đổi. Hãy tải lại.")
+        w.restore(vid)
+    return snapshot(w)
+
+
+import sys
+
+dist = APP / "frontend/dist"
+if dist.is_dir():
+    app.mount("/", StaticFiles(directory=dist, html=True), name="frontend")

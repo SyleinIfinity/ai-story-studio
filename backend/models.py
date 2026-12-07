@@ -1,0 +1,332 @@
+from datetime import datetime, timezone
+from typing import Annotated, Literal
+from uuid import uuid4
+from typing_extensions import TypedDict
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+Id = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,80}$")]
+Provider = Literal["codex", "agy", "mock"]
+Role = Literal["story", "audio", "visual", "quality"]
+Track = Literal["V1", "V2", "V3", "V4", "A1", "A2", "A3", "A4", "A5"]
+Effect = Literal[
+    "none",
+    "zoom-in",
+    "zoom-out",
+    "pan-left",
+    "pan-right",
+    "pan-up",
+    "pan-down",
+    "shake",
+    "fade",
+    "blur",
+    "vignette",
+    "bright",
+    "warm",
+    "flashback",
+    "dream",
+    "horror",
+]
+Category = Literal[
+    "narration",
+    "dialogue",
+    "ambience",
+    "sound-effects",
+    "music",
+    "characters",
+    "expressions",
+    "backgrounds",
+    "illustrations",
+    "props",
+    "overlays",
+    "effects",
+    "thumbnails",
+    "mixes",
+    "exports",
+]
+
+
+def uid():
+    return uuid4().hex
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", validate_assignment=True, allow_inf_nan=False
+    )
+
+
+class ChapterRef(Model):
+    id: Id = Field(default_factory=uid)
+    title: str = Field(min_length=1, max_length=200)
+
+
+class Project(Model):
+    schema_version: Literal[1] = 1
+    id: Id = Field(default_factory=uid)
+    title: str = Field(min_length=1, max_length=200)
+    kind: Literal["OneShot", "Series"] = "OneShot"
+    language: str = "Tiếng Việt"
+    created: str = Field(default_factory=now)
+    chapters: list[ChapterRef] = Field(min_length=1)
+
+
+class Metadata(Model):
+    genre: str = "Kinh dị"
+    additional_genres: list[str] = []
+    idea: str = ""
+    perspective: str = "Ngôi thứ ba"
+    style: str = ""
+    audience: str = ""
+    target_minutes: float = Field(2, gt=0, le=600)
+    estimated_chapters: int = Field(1, ge=1, le=2000)
+    tone: str = ""
+    ending: str = ""
+    restrictions: str = ""
+    instructions: str = ""
+    visual_style: str = "Minh họa điện ảnh"
+    image_provider: Literal["auto", "codex", "flow"] = "auto"
+    speech_provider: Literal["auto", "local", "free-tts", "piper"] = "auto"
+    visual_quality: str = Field("", max_length=500)
+    level: Literal["illustrated", "motion", "cinematic"] = "motion"
+
+
+class Profile(Model):
+    id: Id = Field(default_factory=uid)
+    name: str = Field(min_length=1)
+    aliases: list[str] = []
+    traits: dict[str, str] = {}
+    state: dict[str, str] = {}
+    references: list[Id] = []
+
+
+class Memory(Model):
+    entries: dict[str, str] = {}
+
+
+class Line(Model):
+    id: Id = Field(default_factory=uid)
+    kind: Literal["narration", "dialogue"] = "narration"
+    speaker: str = "narrator"
+    text: str = Field(min_length=1)
+    emotion: str = ""
+    pause_ms: int = Field(250, ge=0, le=60000)
+
+
+class Segment(Model):
+    id: Id = Field(default_factory=uid)
+    title: str
+    stage: str = "Mở đầu"
+    manuscript: str = ""
+    lines: list[Line] = []
+    characters: list[Id] = []
+    backgrounds: list[Id] = []
+    emotion: str = ""
+    time: str = ""
+    weather: str = ""
+    estimated_ms: int = Field(5000, ge=1)
+    audio_cues: str = ""
+    visual_cues: str = ""
+    start_state: str = ""
+    end_state: str = ""
+
+
+class Voice(Model):
+    name: str = "Kore"
+    style: str = ""
+    speed: float = Field(1, ge=0.5, le=2)
+
+
+class Asset(Model):
+    id: Id = Field(default_factory=uid)
+    title: str
+    path: str
+    category: Category
+    kind: Literal["audio", "image", "video"]
+    duration_ms: int = Field(0, ge=0)
+    sha256: str
+    source: str
+    license: str = ""
+    chapter_id: str = ""
+    segment_id: str = ""
+    line_id: str = ""
+    deps: dict[str, str] = {}
+    parameters: dict = {}
+    created: str = Field(default_factory=now)
+
+
+class Shot(Model):
+    method: Literal["static", "motion", "video"] = "motion"
+    id: Id = Field(default_factory=uid)
+    segment_id: Id
+    description: str = ""
+    prompt: str = ""
+    asset_id: str = ""
+    effect: Effect = "zoom-in"
+    duration_ms: int = Field(5000, ge=1, le=86400000)
+
+
+class CameraKeyframe(Model):
+    time_ms: int = Field(ge=0, le=86400000)
+    zoom: float = Field(1, ge=1, le=4)
+    x: float = Field(0.5, ge=0, le=1)
+    y: float = Field(0.5, ge=0, le=1)
+
+
+class Clip(Model):
+    id: Id = Field(default_factory=uid)
+    track: Track
+    asset_id: str = ""
+    segment_id: str = ""
+    line_id: str = ""
+    shot_id: str = ""
+    start_ms: int = Field(0, ge=0, le=86400000)
+    duration_ms: int = Field(ge=1, le=86400000)
+    source_in_ms: int = Field(0, ge=0)
+    effect: Effect = "none"
+    transition: Literal["none", "crossfade"] = "none"
+    transition_ms: int = Field(400, ge=1, le=10000)
+    keyframes: list[CameraKeyframe] = Field(default_factory=list, max_length=32)
+    volume: float = Field(1, ge=0, le=4)
+    speed: float = Field(1, ge=0.5, le=2)
+    fade_in_ms: int = Field(0, ge=0)
+    fade_out_ms: int = Field(0, ge=0)
+    loop: bool = False
+    enabled: bool = True
+    text: str = ""
+    caption_source: Literal["estimated", "espeak", "whisper"] = "estimated"
+    caption_uncertain: bool = False
+    caption_basis: str = ""
+    subtitle_position: Literal["top", "middle", "bottom"] = "bottom"
+    x: float = Field(0, ge=0, le=1)
+    y: float = Field(0, ge=0, le=1)
+    scale: float = Field(1, gt=0, le=1)
+
+
+class Timeline(Model):
+    schema_version: Literal[1] = 1
+    clips: list[Clip] = []
+    muted: list[Track] = []
+    timing_hash: str = ""
+    normalize: bool = False
+    duck: bool = False
+
+
+class RenderSettings(Model):
+    width: int = Field(1920, ge=160, le=3840, multiple_of=2)
+    height: int = Field(1080, ge=90, le=3840, multiple_of=2)
+    fps: int = Field(30, ge=1, le=60)
+    crf: int = Field(20, ge=12, le=35)
+
+
+class Chapter(Model):
+    manuscript: str = ""
+    outline: str = ""
+    style: str = ""
+    segments: list[Segment] = []
+    storyboard: list[Shot] = []
+    audio_plan: str = ""
+    timeline: Timeline = Field(default_factory=Timeline)
+
+    @model_validator(mode="after")
+    def unique_ids(self):
+        for ids in (
+            [s.id for s in self.segments],
+            [l.id for s in self.segments for l in s.lines],
+            [s.id for s in self.storyboard],
+            [c.id for c in self.timeline.clips],
+        ):
+            if len(ids) != len(set(ids)):
+                raise ValueError("Trùng mã định danh trong chương.")
+        return self
+
+
+class FlowRequestRecord(TypedDict):
+    id: Id
+    target: Annotated[list[str], Field(min_length=6, max_length=6)]
+    title: str
+    status: Literal["pending", "accepted", "rejected"]
+    estimate: Annotated[int, Field(ge=0)]
+    actual: Annotated[int, Field(ge=0)] | None
+    prompt: str
+    references: list[Id]
+    deps: dict[str, str]
+    asset_id: str
+    attempt: Annotated[int, Field(ge=1)]
+
+
+class Production(Model):
+    manual_balance: int | None = Field(None, ge=0)
+    balance_baseline: int = Field(0, ge=0)
+    limits: dict[str, int] = {"credits": 0, "images": 20, "motion": 0, "attempts": 2}
+    requests: list[FlowRequestRecord] = []
+    native_attempts: dict[str, int] = {}
+
+
+class Content(Model):
+    production: Production = Field(default_factory=Production)
+    metadata: Metadata = Field(default_factory=Metadata)
+    characters: list[Profile] = []
+    backgrounds: list[Profile] = []
+    bible: Memory = Field(default_factory=Memory)
+    state: Memory = Field(default_factory=Memory)
+    voices: dict[str, Voice] = {}
+    render: RenderSettings = Field(default_factory=RenderSettings)
+    chapters: dict[Id, Chapter]
+    assets: list[Asset] = []
+
+
+class Session(Model):
+    project_id: Id
+    module: Role
+    provider: Literal["codex", "agy", "gemini", "mock"]
+    model: str = ""
+    thread_id: str = ""
+    created: str = Field(default_factory=now)
+    last_activity: str = Field(default_factory=now)
+    status: Literal["new", "active", "expired"] = "new"
+    usage: dict = {}
+
+
+class ClipEdit(Model):
+    clip_id: Id
+    start_ms: int | None = Field(None, ge=0, le=86400000)
+    duration_ms: int | None = Field(None, ge=1, le=86400000)
+    volume: float | None = Field(None, ge=0, le=4)
+    effect: Effect | None = None
+    enabled: bool | None = None
+    asset_id: Id | None = None
+
+
+class AudioCue(Model):
+    segment_id: Id
+    line_id: str = ""
+    track: Literal["A3", "A4", "A5"]
+    description: str
+    asset_id: str = ""
+    offset_ms: int = Field(0, ge=0)
+    duration_ms: int = Field(1000, ge=1, le=86400000)
+    volume: float = Field(0.35, ge=0, le=4)
+    fade_in_ms: int = Field(0, ge=0)
+    fade_out_ms: int = Field(0, ge=0)
+    loop: bool = False
+
+
+class Proposal(Model):
+    reply: str
+    clip_edits: list[ClipEdit] | None = None
+    audio_events: list[AudioCue] | None = None
+    voices: dict[Id, Voice] | None = None
+    manuscript: str | None = None
+    outline: str | None = None
+    segments: list[Segment] | None = None
+    characters: list[Profile] | None = None
+    backgrounds: list[Profile] | None = None
+    bible: Memory | None = None
+    state: Memory | None = None
+    audio_plan: str | None = None
+    storyboard: list[Shot] | None = None

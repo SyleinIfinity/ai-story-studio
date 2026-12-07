@@ -1,0 +1,328 @@
+export type Studio = 'story' | 'audio' | 'visual'
+export type Agent = 'codex' | 'agy' | 'mock'
+export interface Ref {
+  id: string
+  title: string
+}
+export interface Project {
+  id: string
+  title: string
+  kind: 'OneShot' | 'Series'
+  language: string
+  chapters: Ref[]
+}
+export interface Line {
+  id: string
+  kind: 'narration' | 'dialogue'
+  speaker: string
+  text: string
+  emotion: string
+  pause_ms: number
+}
+export interface Segment extends Ref {
+  stage: string
+  manuscript: string
+  lines: Line[]
+  visual_cues: string
+  audio_cues: string
+  characters: string[]
+  backgrounds: string[]
+}
+export interface Profile {
+  id: string
+  name: string
+  aliases: string[]
+  traits: Record<string, string>
+  state: Record<string, string>
+  references: string[]
+}
+export interface Clip {
+  caption_source?: string
+  caption_uncertain?: boolean
+  subtitle_position?: 'top' | 'middle' | 'bottom'
+  transition?: 'none' | 'crossfade'
+  transition_ms?: number
+  keyframes?: { time_ms: number; zoom: number; x: number; y: number }[]
+  id: string
+  track: string
+  asset_id: string
+  segment_id: string
+  line_id: string
+  shot_id: string
+  start_ms: number
+  duration_ms: number
+  source_in_ms: number
+  effect: string
+  volume: number
+  speed: number
+  fade_in_ms: number
+  fade_out_ms: number
+  loop: boolean
+  enabled: boolean
+  text: string
+  x: number
+  y: number
+  scale: number
+}
+export interface Shot {
+  method?: string
+  id: string
+  segment_id: string
+  description: string
+  prompt: string
+  effect: string
+  duration_ms: number
+  asset_id: string
+}
+export interface Chapter {
+  manuscript: string
+  outline: string
+  segments: Segment[]
+  audio_plan: string
+  style: string
+  storyboard: Shot[]
+  timeline: {
+    clips: Clip[]
+    muted: string[]
+    duck: boolean
+    normalize: boolean
+  }
+}
+export interface Asset {
+  id: string
+  title: string
+  path: string
+  chapter_id: string
+  line_id: string
+  segment_id: string
+  category: string
+  source: string
+  kind: 'audio' | 'image' | 'video'
+  duration_ms: number
+  license: string
+}
+export interface Meta {
+  genre: string
+  additional_genres: string[]
+  idea: string
+  perspective: string
+  style: string
+  audience: string
+  target_minutes: number
+  estimated_chapters: number
+  tone: string
+  ending: string
+  restrictions: string
+  instructions: string
+  image_provider?: string
+  speech_provider?: string
+  visual_quality?: string
+  visual_style: string
+  level: string
+}
+export interface FlowRequest {
+  id: string
+  target: string[]
+  title: string
+  prompt: string
+  references: string[]
+  estimate: number
+  actual: number | null
+  status: 'pending' | 'accepted' | 'rejected'
+  attempt: number
+}
+export interface Content {
+  production: {
+    manual_balance: number | null
+    balance_baseline: number
+    limits: Record<string, number>
+    requests: FlowRequest[]
+  }
+  metadata: Meta
+  characters: Profile[]
+  backgrounds: Profile[]
+  bible: { entries: Record<string, string> }
+  state: { entries: Record<string, string> }
+  voices: Record<string, { name: string; style: string; speed: number }>
+  assets: Asset[]
+  chapters: Record<string, Chapter>
+  render: { width: number; height: number; fps: number; crf: number }
+}
+export interface Session {
+  thread_id: string
+  module: string
+  model: string
+  provider: Agent
+  status: string
+  last_activity: string
+  usage: object
+}
+export interface Workspace {
+  project: Project
+  content: Content
+  revision: string
+  path: string
+  state: { chapter_id?: string; module?: Studio; segment_id?: string }
+  sessions: Record<string, Session>
+  outdated: string[]
+  missing: string[]
+}
+export interface Settings {
+  autosave: boolean
+  provider: Agent
+  model: string
+}
+export interface Connection {
+  ready: boolean
+  quota?: { group: string; window: string; remaining: number }[]
+  installed: boolean
+  message: string
+  checked: string
+  account: string
+}
+export interface Home {
+  recent: {
+    path: string
+    title: string
+    id: string
+    kind: string
+    opened: string
+  }[]
+  agents: Record<Agent, Connection>
+  settings: Settings
+  media_policy: {
+    google: string
+    whisper: boolean
+    piper: boolean
+    piper_voices: string[]
+    free_tts: boolean
+  }
+  open: Workspace | null
+  ffmpeg: boolean
+  ffprobe: boolean
+}
+export interface Task {
+  review?: 'accepted' | 'rejected'
+  id: string
+  kind: string
+  status: string
+  progress: number
+  message: string
+  events: string[]
+  stream?: string
+  created: string
+  params: Record<string, unknown>
+  result?: {
+    proposal?: Record<string, unknown>
+    chapter_id?: string
+    revision?: string
+    path?: string
+    asset_id?: string
+  }
+}
+export const names = {
+  story: 'Sáng tác truyện',
+  audio: 'Tạo âm thanh',
+  visual: 'Tạo video',
+}
+export const providers = {
+  codex: 'Codex CLI',
+  agy: 'Antigravity CLI',
+  mock: 'Mô phỏng kiểm thử',
+}
+export const genres = [
+  'Lãng mạn',
+  'Học đường',
+  'Kinh dị',
+  'Bí ẩn',
+  'Trinh thám',
+  'Kỳ ảo',
+  'Tu tiên',
+  'Chuyển sinh',
+  'Khoa học viễn tưởng',
+  'Sinh tồn',
+  'Kết hợp',
+]
+export const categories: Record<string, string> = {
+  narration: 'Lời kể',
+  dialogue: 'Lời thoại',
+  ambience: 'Âm thanh môi trường',
+  'sound-effects': 'Hiệu ứng âm thanh',
+  music: 'Nhạc nền',
+  characters: 'Hình nhân vật',
+  expressions: 'Biểu cảm',
+  backgrounds: 'Bối cảnh',
+  illustrations: 'Tranh minh họa',
+  props: 'Đạo cụ',
+  overlays: 'Lớp phủ',
+  effects: 'Hiệu ứng',
+  thumbnails: 'Ảnh bìa',
+  mixes: 'Bản phối',
+  exports: 'Bản kết xuất',
+}
+export const tracks: Record<string, string> = {
+  V4: 'Phụ đề',
+  V3: 'Hiệu ứng',
+  V2: 'Lớp phủ',
+  V1: 'Hình ảnh',
+  A1: 'Lời kể',
+  A2: 'Lời thoại',
+  A3: 'Môi trường',
+  A4: 'Hiệu ứng âm',
+  A5: 'Nhạc nền',
+}
+export const effects: Record<string, string> = {
+  none: 'Tĩnh',
+  'zoom-in': 'Phóng gần',
+  'zoom-out': 'Thu xa',
+  'pan-left': 'Lia trái',
+  'pan-right': 'Lia phải',
+  'pan-up': 'Lia lên',
+  'pan-down': 'Lia xuống',
+  shake: 'Rung máy',
+  fade: 'Mờ dần',
+  blur: 'Làm nhòe',
+  vignette: 'Tối góc',
+  bright: 'Tăng sáng',
+  warm: 'Sắc ấm',
+  flashback: 'Hồi tưởng',
+  dream: 'Giấc mơ',
+  horror: 'Kinh dị',
+}
+export const uid = () => crypto.randomUUID().replaceAll('-', '')
+export const stamp = (s: string) =>
+  s ? new Date(s).toLocaleString('vi-VN') : 'Chưa kiểm tra'
+export const duration = (ms: number) =>
+  (ms / 1000).toLocaleString('vi-VN', { maximumFractionDigits: 1 }) + ' giây'
+export const mediaUrl = (w: Workspace, a: string) =>
+  '/api/work/media/' + w.project.id + '/' + a
+let activePath = ''
+export function setPath(s: string) {
+  activePath = s
+}
+export async function api<T = any>(route: string, data?: unknown): Promise<T> {
+  const r = await fetch('/api/' + route, {
+    method: data === undefined ? 'GET' : 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Studio': '1',
+      'X-Studio-Window': sessionStorage.getItem('studioWindow') || '',
+      'X-Workspace': encodeURIComponent(activePath),
+    },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  })
+  let value
+  try {
+    value = await r.json()
+  } catch {
+    throw new Error(
+      'Không thể kết nối máy chủ cục bộ. Hãy dùng trình khởi chạy.',
+    )
+  }
+  if (!r.ok)
+    throw Object.assign(
+      new Error(value.error || 'Không thể thực hiện thao tác.'),
+      { details: value },
+    )
+  return value
+}
