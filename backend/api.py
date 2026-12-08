@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from filelock import FileLock, Timeout
 from pydantic import Field, ValidationError
 
-from . import captions, flow, agents, media, story, tasks, timeline
+from . import compute, captions, flow, agents, media, story, tasks, timeline
 from .models import (
     Category,
     Chapter,
@@ -230,14 +230,16 @@ def home():
         settings["model"] = ""
     whisper_error = ""
     try:
-        whisper_ready = bool(captions.whisper_model())
+        whisper_path = captions.whisper_model()
+        whisper_ready = bool(whisper_path)
     except Waiting as exc:
-        whisper_ready, whisper_error = False, str(exc)
+        whisper_path, whisper_ready, whisper_error = None, False, str(exc)
     return dict(
         recent=settings.get("recent", []),
         settings={
             k: settings.get(k, v)
             for k, v in {
+                **compute.DEFAULTS,
                 "autosave": True,
                 "provider": "codex",
                 "model": "",
@@ -250,12 +252,21 @@ def home():
             **media.capabilities(),
             "whisper": whisper_ready,
             "whisper_error": whisper_error,
+            "whisper_compute": compute.verified(
+                "whisper", Path(whisper_path) / "model.bin"
+            )
+            if whisper_path
+            else None,
         },
         open=snapshot(workspace) if workspace else None,
     )
 
 
 class Options(Model):
+    vieneu_device: Literal["auto", "cpu", "cuda"] = "auto"
+    whisper_device: Literal["auto", "cpu", "cuda"] = "auto"
+    whisper_precision: Literal["auto", "float32", "float16", "int8_float16"] = "auto"
+    gpu_fallback: bool = False
     autosave: bool = True
     provider: Provider = "codex"
     model: str = Field("", max_length=100)
@@ -263,7 +274,7 @@ class Options(Model):
 
 @app.post("/api/settings")
 def settings(body: Options):
-    patch_prefs(**body.model_dump())
+    patch_prefs(**body.model_dump(exclude_unset=True))
     return {"ok": True}
 
 

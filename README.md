@@ -81,6 +81,20 @@ In **Tạo âm thanh**, choose VieNeu, assign a preset to each speaker and audit
 
 In **Sáng tác truyện**, add a beat with its narrative purpose and select the relevant production lines. **Tạo video** can bind each shot to a beat, line or manual time. Word offsets use verified script matches where available. Missing anchors interpolate between neighboring boundaries. Shot image generation supports individual shots and batches of missing or outdated artwork. Explicitly assigned reusable artwork is preserved. Rebuild timing after speech changes. Manual video clip placement and duration remain editable. The quality panel flags missing assets, unmatched speech, long holds, repeated artwork, uncovered beats and subtitle timing. The original script remains authoritative.
 
+## Optional NVIDIA compute on Arch Linux
+
+`./scripts/install-cuda.sh` installs user-space CUDA 12 libraries and ONNX Runtime GPU in a separate Python 3.12 environment. The measured installation occupies about 2.7 GiB. It reuses the existing VieNeu and Whisper model files. The NVIDIA system driver and the application's CPU environments are managed separately.
+
+Open **Cài đặt → Công cụ cục bộ** to select the speech and subtitle devices independently. On the tested GTX 1650, **Tự chọn** uses VieNeu CPU FP32 and Whisper CPU INT8. For a fast subtitle draft, set **Thiết bị căn phụ đề → NVIDIA CUDA**. The locally qualified precision is `int8_float16`. Processing seven identical lines fell from 26.24 s to 18.96 s, with two additional recognition edits. The TTS CUDA experiments did not meet the production criteria. See the [GPU comparison](PROJECT_STATUS.md#gtx-1650-benchmark).
+
+On another machine or after changing drivers, run calibration using an existing workspace with at least three short recorded lines.
+
+```sh
+.venv/bin/python scripts/calibrate_whisper.py "/path/to/workspace" --apply
+```
+
+Calibration reads the first chapter, runs each candidate once for warm-up and three times for measurement, and saves qualifying choices in the application data directory. A calibration that finds a throughput gain of at least 15% and no additional script edits on that chapter can enable automatic CUDA selection there. GPU library paths apply only to child processes. Each worker exits when its stage finishes. A checked CPU fallback option allows one retry with the same engine and records the switch in the task log. Existing speech WAVs can be reused across devices. Subtitle alignment caches distinguish CUDA precisions and preserve prior CPU cache compatibility.
+
 ## Speech, libraries and subtitles
 
 - **eSpeak NG** runs offline and reports word positions during synthesis. The manifest stores word starts and script offsets. Voice mappings are persistent, and matching speech can share original files.

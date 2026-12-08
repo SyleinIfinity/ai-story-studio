@@ -12,6 +12,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
+from . import compute
 from .storage import APP, StudioError, Waiting, fingerprint
 
 
@@ -183,30 +184,70 @@ def align(job, req):
     names = [q.name[:64] for q in c.characters if q.id in speakers][:8]
     if filehash(w.asset_path(asset)) != asset.sha256:
         raise StudioError("Tệp âm thanh đã thay đổi. Hãy nhập lại tệp.")
-    cache_key = fingerprint(
-        [
-            "word-observations-v3",
-            *([names] if names else []),
-            asset.sha256,
-            original,
-            str(Path(model).resolve()),
-            Path(model, "model.bin").stat().st_mtime_ns,
-            p.language,
-        ]
+    device, precision, fallback = compute.choice(
+        "whisper", Path(model) / "model.bin", job
     )
-    if asset.parameters.get("alignment", {}).get("cache_key") == cache_key:
-        return {"asset_id": asset.id, "cached": True}
-    response = []
-    rc = job.process(
-        [sys.executable, "-m", "backend.captions", model, str(w.asset_path(asset))],
-        cwd=APP,
-        stdin=json.dumps({"text": original, "language": p.language, "names": names}),
-        line=lambda s: response.append(s) if s.startswith('{"source"') else None,
-    )
-    if rc or not response:
+    while True:
+        cache_key = fingerprint(
+            [
+                "word-observations-v3",
+                *([device, precision] if device == "cuda" else []),
+                *([names] if names else []),
+                asset.sha256,
+                original,
+                str(Path(model).resolve()),
+                Path(model, "model.bin").stat().st_mtime_ns,
+                p.language,
+            ]
+        )
+        if asset.parameters.get("alignment", {}).get("cache_key") == cache_key:
+            return {
+                "asset_id": asset.id,
+                "cached": True,
+                "compute": device + "/" + precision,
+            }
+        if device == "cuda":
+            try:
+                compute.check_capacity("whisper")
+            except Waiting as exc:
+                if not fallback:
+                    raise
+                compute.notify_cpu(job, str(exc) + " Đang chuyển sang CPU.")
+                device, precision = "cpu", "int8"
+                continue
+        response = []
+        rc = job.process(
+            [sys.executable, "-m", "backend.captions", model, str(w.asset_path(asset))],
+            cwd=APP,
+            stdin=json.dumps(
+                {
+                    "text": original,
+                    "language": p.language,
+                    "names": names,
+                    "device": device,
+                    "precision": precision,
+                }
+            ),
+            line=lambda s: response.append(s) if s.startswith('{"source"') else None,
+            **({"env": compute.gpu_environment()} if device == "cuda" else {}),
+        )
+        if not rc and response:
+            break
+        if device == "cuda" and fallback:
+            job.check()
+            compute.notify_cpu(
+                job, "Căn lời bằng CUDA thất bại. Đang thử lại một lần bằng CPU."
+            )
+            device, precision = "cpu", "int8"
+            continue
+        if device == "cuda":
+            raise StudioError(
+                "Căn lời bằng CUDA thất bại. Kiểm tra VRAM và thư viện CUDA/cuDNN, hoặc chọn CPU."
+            )
         raise StudioError("Không căn được lời đọc bằng mô hình cục bộ.")
     alignment = json.loads(response[-1])
     alignment["cache_key"] = cache_key
+    alignment["compute"] = device + "/" + precision
 
     def attach(p, c):
         next(a for a in c.assets if a.id == asset.id).parameters["alignment"] = (
@@ -214,7 +255,7 @@ def align(job, req):
         )
 
     w.mutate(attach, rev)
-    return {"asset_id": asset.id, "cached": False}
+    return {"asset_id": asset.id, "cached": False, "compute": alignment["compute"]}
 
 
 def decode_speech(path):
@@ -254,8 +295,15 @@ if __name__ == "__main__":
 
     params = json.load(sys.stdin)
     model = WhisperModel(
-        sys.argv[1], device="cpu", compute_type="int8", local_files_only=True
+        sys.argv[1],
+        device=params.get("device", "cpu"),
+        compute_type=params.get("precision", "int8"),
+        local_files_only=True,
     )
+    if params.get("device") == "cuda" and (
+        model.model.device != "cuda" or model.model.compute_type != params["precision"]
+    ):
+        raise RuntimeError("CUDA precision or device mismatch")
     lang = {
         "Tiếng Việt": "vi",
         "English": "en",
@@ -280,4 +328,13 @@ if __name__ == "__main__":
     ]
     result = match_script(params["text"], observations)
     result["inference_seconds"] = round(perf_counter() - start, 3)
+    if params.get("measure_vram") and model.model.device == "cuda":
+        snapshot = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory",
+             "--format=csv,noheader,nounits"], text=True, timeout=5
+        )
+        result["allocated_mib"] = max((
+            int(memory) for pid, memory in (line.split(",") for line in snapshot.splitlines())
+            if pid.strip() == str(os.getpid()) and memory.strip().isdigit()
+        ), default=0)
     print(json.dumps(result, ensure_ascii=False))

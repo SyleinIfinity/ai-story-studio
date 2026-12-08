@@ -18,6 +18,7 @@ class Job:
     def __init__(self, w, kind, params):
         self.w = w
         self.stop = threading.Event()
+        self.used_cpu_fallback = False
         self.data = dict(
             id=uid(),
             kind=kind,
@@ -128,7 +129,12 @@ class Job:
             result = fn(self)
             self.check()
             self.data.update(
-                status="completed", progress=100, message="Hoàn thành", result=result
+                status="completed",
+                progress=100,
+                message="Hoàn thành · đã dùng CPU dự phòng"
+                if self.used_cpu_fallback
+                else "Hoàn thành",
+                result=result,
             )
         except Waiting as e:
             self.data.update(status="waiting", message=str(e))

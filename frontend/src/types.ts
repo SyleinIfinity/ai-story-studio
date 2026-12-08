@@ -179,6 +179,10 @@ export interface Workspace {
   missing: string[]
 }
 export interface Settings {
+  vieneu_device: string
+  whisper_device: string
+  whisper_precision: string
+  gpu_fallback: boolean
   autosave: boolean
   provider: Agent
   model: string
@@ -204,6 +208,8 @@ export interface Home {
   media_policy: {
     google: string
     whisper: boolean
+    whisper_compute?: { precision: string; precisions: string[]; automatic: boolean }
+    vieneu_compute?: { precision: string; precisions: string[]; automatic: boolean }
     whisper_error?: string
     vieneu: boolean
     vieneu_version: string

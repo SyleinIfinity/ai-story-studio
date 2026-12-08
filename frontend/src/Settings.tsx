@@ -199,6 +199,64 @@ export function SettingsPanel({
                 ' giọng ngoại tuyến'
               : 'Chưa cài mô hình'}
           </p>
+          {(['vieneu', 'whisper'] as const).map((engine) => {
+            const verified = home.media_policy[`${engine}_compute`]
+            const key = `${engine}_device` as const
+            return (
+              <Field
+                key={engine}
+                label={
+                  engine === 'vieneu'
+                    ? 'Thiết bị đọc VieNeu'
+                    : 'Thiết bị căn phụ đề'
+                }
+              >
+                <select
+                  value={settings[key]}
+                  onChange={(e) => S({ ...settings, [key]: e.target.value })}
+                >
+                  <option value="auto">
+                    Tự chọn · {verified?.automatic ? 'CUDA ' + verified.precision : 'CPU'}
+                  </option>
+                  <option value="cpu">
+                    CPU · {engine === 'vieneu' ? 'FP32' : 'INT8'}
+                  </option>
+                  <option value="cuda" disabled={!verified}>
+                    NVIDIA CUDA{verified ? '' : ' · chưa đạt kiểm định'}
+                  </option>
+                </select>
+              </Field>
+            )
+          })}
+          {home.media_policy.whisper_compute &&
+            (settings.whisper_device === 'cuda' ||
+              (settings.whisper_device === 'auto' && home.media_policy.whisper_compute.automatic)) && (
+              <Field label="Độ chính xác CUDA cho phụ đề">
+                <select
+                  value={settings.whisper_precision}
+                  onChange={(e) =>
+                    S({ ...settings, whisper_precision: e.target.value })
+                  }
+                >
+                  <option value="auto">Tự chọn</option>
+                  {home.media_policy.whisper_compute.precisions.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            )}
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={settings.gpu_fallback}
+              onChange={(e) =>
+                S({ ...settings, gpu_fallback: e.target.checked })
+              }
+            />
+            Cho phép thử lại trên CPU khi CUDA gặp lỗi
+          </label>
           <h3>Chỉ sử dụng miễn phí và quyền lợi thuê bao hiện có</h3>
           <p>Giọng đọc eSpeak NG và phụ đề theo lời đọc xử lý trên máy.</p>
           <p>

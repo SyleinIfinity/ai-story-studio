@@ -6,6 +6,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from . import compute
 from .storage import APP, StudioError, Waiting
 
 
@@ -108,6 +109,7 @@ class Worker:
             raise Waiting("Hãy gán giọng VieNeu cho từng người nói trong Tạo âm thanh.")
         self.job.check()
         if not self.proc:
+            compute.choice("vieneu", None, self.job)
             exe, models = paths()
             env = dict(
                 os.environ,
@@ -143,5 +145,6 @@ class Worker:
             "voice": voice,
             "model": "VieNeu-TTS-v3-Turbo",
             "precision": "fp32",
+            "compute": "cpu/fp32",
             "sdk": self.info["version"],
         }
