@@ -16,6 +16,60 @@ from .models import CameraKeyframe, Clip, Shot, Timeline, uid
 from .storage import StudioError, atomic, encode, fingerprint
 
 
+def shot_boundaries(shots, segment, speech, start, end):
+    """Interpolate only unanchored cuts between their nearest known boundaries."""
+    boundaries = {0: start, len(shots): end}
+    for i, shot in enumerate(shots):
+        beat = next((b for b in segment.beats if b.id == shot.beat_id), None)
+        line_id = shot.line_id or (beat.line_ids[0] if beat else "")
+        shot.timing = "estimated"
+        if shot.offset_ms is not None:
+            at = start + shot.offset_ms
+            shot.timing = "manual"
+        elif line_id in speech:
+            clip, asset, text = speech[line_id]
+            at = clip.start_ms
+            shot.timing = "line"
+            if shot.word_offset is not None:
+                al = asset.parameters.get("alignment", {})
+                word = next(
+                    (v for v in al.get("words", []) if v["offset"] == shot.word_offset),
+                    None,
+                )
+                if (
+                    word
+                    and al.get("script") == fingerprint(text)
+                    and not al.get("differences")
+                ):
+                    at += max(
+                        0, round((word["start_ms"] - clip.source_in_ms) / clip.speed)
+                    )
+                    shot.timing = "word"
+                else:
+                    shot.timing = "estimated"
+        else:
+            continue
+        if i == 0 and at != start:
+            raise StudioError("Cảnh mở đầu cần bắt đầu ở đầu phân đoạn.")
+        boundaries[i] = at
+    for left, right in zip(sorted(boundaries), sorted(boundaries)[1:]):
+        lo, hi = boundaries[left], boundaries[right]
+        if hi - lo < right - left:
+            raise StudioError("Các mốc cảnh trùng nhau hoặc sai thứ tự.")
+        weights = [sh.duration_ms for sh in shots[left:right]]
+        elapsed = 0
+        for i, weight in enumerate(weights[:-1], left + 1):
+            elapsed += weight
+            boundaries[i] = min(
+                hi - (right - i),
+                max(
+                    boundaries[i - 1] + 1,
+                    lo + round((hi - lo) * elapsed / sum(weights)),
+                ),
+            )
+    return [boundaries[i] for i in range(len(shots) + 1)]
+
+
 def build(p, c, cid, audio_only=False):
     ch = c.chapters[cid]
     old = ch.timeline
@@ -25,6 +79,13 @@ def build(p, c, cid, audio_only=False):
     shots = []
     pos = 0
     offsets = {}
+    by_line = {
+        a.line_id: a
+        for a in c.assets
+        if a.chapter_id == cid and a.line_id and a.kind == "audio"
+    }
+    all_lines = [l for segment in ch.segments for l in segment.lines]
+    following = {a.id: b for a, b in zip(all_lines, all_lines[1:])}
     for s in ch.segments:
         offsets[s.id] = pos
         start = pos
@@ -35,17 +96,9 @@ def build(p, c, cid, audio_only=False):
             and a.segment_id == s.id
             and a.category == "illustrations"
         ]
-        for line in s.lines:
-            a = next(
-                (
-                    a
-                    for a in reversed(c.assets)
-                    if a.chapter_id == cid
-                    and a.line_id == line.id
-                    and a.kind == "audio"
-                ),
-                None,
-            )
+        speech = {}
+        for index, line in enumerate(s.lines):
+            a = by_line.get(line.id)
             if not a:
                 raise StudioError("Thiếu lời đọc cho phân đoạn " + s.title + ".")
             prev = next(
@@ -67,6 +120,18 @@ def build(p, c, cid, audio_only=False):
             cl.segment_id = s.id
             cl.line_id = line.id
             cl.duration_ms = max(1, round((a.duration_ms - cl.source_in_ms) / cl.speed))
+            if a.source == "vieneu":
+                if not prev or prev.asset_id != a.id or not cl.source_in_ms:
+                    cl.source_in_ms = max(0, a.parameters.get("leading_ms", 0) - 100)
+                if not prev or prev.asset_id != a.id:
+                    cl.speed = (
+                        c.voices[line.speaker].speed if line.speaker in c.voices else 1
+                    )
+                tail = max(0, a.parameters.get("trailing_ms", 0) - 130)
+                cl.duration_ms = max(
+                    1, round((a.duration_ms - cl.source_in_ms - tail) / cl.speed)
+                )
+            speech[line.id] = (cl, a, line.text)
             clips.append(cl)
             previous = [
                 item
@@ -107,7 +172,23 @@ def build(p, c, cid, audio_only=False):
                         basis,
                     )
                     clips.append(sub)
-            pos += cl.duration_ms + line.pause_ms
+            pause = line.pause_ms
+            if a.source == "vieneu":
+                if pause == 250:
+                    change = (
+                        index + 1 < len(s.lines)
+                        and s.lines[index + 1].speaker != line.speaker
+                    )
+                    pause = {"slow": 240, "balanced": 160, "fast": 100}[
+                        c.metadata.pacing
+                    ] + (50 if change else 0)
+                embedded = min(130, a.parameters.get("trailing_ms", 0)) / cl.speed
+                next_line = following.get(line.id)
+                upcoming = by_line.get(next_line.id) if next_line else None
+                if upcoming and upcoming.source == "vieneu":
+                    embedded += min(100, upcoming.parameters.get("leading_ms", 0))
+                pause = max(0, round(pause - embedded))
+            pos += cl.duration_ms + pause
         if pos == start:
             pos += s.estimated_ms
         if audio_only:
@@ -115,6 +196,7 @@ def build(p, c, cid, audio_only=False):
         shotlist = [
             sh.model_copy(deep=True) for sh in ch.storyboard if sh.segment_id == s.id
         ]
+        legacy_single = not shotlist
         if not shotlist:
             shotlist = [
                 Shot(
@@ -125,18 +207,15 @@ def build(p, c, cid, audio_only=False):
                     effect="none" if c.metadata.level == "illustrated" else "zoom-in",
                 )
             ]
-        total = sum(sh.duration_ms for sh in shotlist)
+        cuts = shot_boundaries(shotlist, s, speech, start, pos)
         last = start
         for idx, shot in enumerate(shotlist):
-            if not shot.asset_id and images:
+            if not shot.asset_id and legacy_single and images:
                 shot.asset_id = images[-1].id
             if not shot.asset_id:
                 raise StudioError("Thiếu hình minh họa cho " + s.title + ".")
-            duration = (
-                pos - last
-                if idx == len(shotlist) - 1
-                else max(1, round((pos - start) * shot.duration_ms / total))
-            )
+            last = cuts[idx]
+            duration = cuts[idx + 1] - last
             shot.duration_ms = duration
             shots.append(shot)
             prior = next(
@@ -150,8 +229,9 @@ def build(p, c, cid, audio_only=False):
             cl.segment_id = s.id
             cl.shot_id = shot.id
             cl.asset_id = shot.asset_id
-            cl.start_ms = last
-            cl.duration_ms = duration
+            if not (prior and prior.manual_timing):
+                cl.start_ms = last
+                cl.duration_ms = duration
             source = next((a for a in c.assets if a.id == shot.asset_id), None)
             if shot.method == "video" and (not source or source.kind != "video"):
                 raise StudioError(
@@ -165,6 +245,12 @@ def build(p, c, cid, audio_only=False):
         for x in old.clips
         if not x.line_id and (x.track != "V1" or (not audio_only and not x.shot_id))
     )
+    line_starts = {
+        x.line_id: x.start_ms for x in clips if x.line_id and x.track in ("A1", "A2")
+    }
+    for cue in clips:
+        if cue.cue_line_id in line_starts and not cue.manual_timing:
+            cue.start_ms = line_starts[cue.cue_line_id] + cue.cue_offset_ms
     if audio_only:
         clips.extend(x for x in old.clips if x.track == "V1")
     else:
@@ -176,6 +262,24 @@ def build(p, c, cid, audio_only=False):
         duck=old.duck,
         normalize=old.normalize,
     )
+
+
+def blockers(w, c, cid):
+    ch = c.chapters[cid]
+    assets = {a.id: a for a in c.assets}
+    failures = []
+    for sh in ch.storyboard:
+        if sh.asset_id not in assets and not any(
+            cl.shot_id == sh.id and cl.track == "V1" and cl.asset_id in assets
+            for cl in ch.timeline.clips
+        ):
+            failures.append("Cảnh thiếu hình: " + sh.description)
+    for cl in ch.timeline.clips:
+        if cl.enabled and cl.track not in ch.timeline.muted and cl.track != "V4":
+            a = assets.get(cl.asset_id)
+            if not a or not w.asset_path(a).is_file():
+                failures.append("Thiếu tệp của clip: " + cl.id)
+    return failures
 
 
 def issues(w, c, cid):
@@ -195,6 +299,13 @@ def issues(w, c, cid):
             warnings.append("Tệp nguồn đã được sửa bên ngoài: " + a.title)
         if a.parameters.get("peak_db", -80) >= -0.01:
             warnings.append("Mức âm chạm ngưỡng cắt đỉnh: " + a.title)
+        if a.kind == "audio" and a.source == "import" and not a.license:
+            warnings.append("Thiếu thông tin quyền sử dụng âm thanh: " + a.title)
+        if (
+            a.parameters.get("leading_ms", 0) + a.parameters.get("trailing_ms", 0)
+            > 1200
+        ):
+            warnings.append("Khoảng lặng dài ở đầu hoặc cuối lời đọc: " + a.title)
         if stale(a, current):
             warnings.append("Cần cập nhật tài nguyên: " + a.title)
     if ch.timeline.timing_hash and ch.timeline.timing_hash != timing_hash(c, cid):
@@ -205,6 +316,33 @@ def issues(w, c, cid):
                 warnings.append("Chưa gán giọng: " + l.speaker)
             if not any(a.chapter_id == cid and a.line_id == l.id for a in c.assets):
                 warnings.append("Thiếu lời đọc: " + l.text[:45])
+        beats = {shot.beat_id for shot in ch.storyboard if shot.segment_id == s.id}
+        for beat in s.beats:
+            if beat.id not in beats:
+                warnings.append("Nhịp truyện chưa có cảnh: " + beat.purpose)
+        previous = ""
+        for sh in (x for x in ch.storyboard if x.segment_id == s.id):
+            if not sh.asset_id:
+                warnings.append("Thiếu hình cho cảnh: " + sh.description)
+            if sh.asset_id and sh.asset_id == previous:
+                warnings.append("Hai cảnh liên tiếp dùng cùng hình: " + sh.description)
+            if sh.duration_ms > 8500 and sh.method in ("static", "motion"):
+                warnings.append("Cảnh giữ cùng hình lâu: " + sh.description)
+            previous = sh.asset_id
+        for line in s.lines:
+            clip = next(
+                (
+                    q
+                    for q in ch.timeline.clips
+                    if q.track in ("A1", "A2") and q.line_id == line.id
+                ),
+                None,
+            )
+            if clip and (
+                len(line.text.split()) * 60000 / clip.duration_ms < 120
+                or len(line.text.split()) * 60000 / clip.duration_ms > 310
+            ):
+                warnings.append("Kiểm tra tốc độ lời đọc: " + line.text[:45])
         assigned = {shot.asset_id for shot in ch.storyboard if shot.segment_id == s.id}
         assigned.update(
             clip.asset_id
@@ -218,6 +356,16 @@ def issues(w, c, cid):
         ):
             warnings.append("Thiếu hình: " + s.title)
     subtitles = [cl for cl in ch.timeline.clips if cl.track == "V4" and cl.enabled]
+    for cl in (
+        q for q in ch.timeline.clips if q.track in ("A1", "A2") and q.asset_id in assets
+    ):
+        alignment = assets[cl.asset_id].parameters.get("alignment", {})
+        kinds = {d["type"] for d in alignment.get("differences", [])}
+        if kinds & {"delete", "insert", "replace"}:
+            warnings.append(
+                "ASR phát hiện lời thiếu, thừa hoặc đọc khác: "
+                + assets[cl.asset_id].title[:40]
+            )
     if any(cl.caption_uncertain for cl in subtitles):
         warnings.append(
             "Có phụ đề ước tính hoặc lời đọc chưa khớp kịch bản. Hãy nghe kiểm tra."
@@ -440,6 +588,19 @@ def styled_subtitles(clips, width, height):
 
 def compile_render(w, c, req, tmp):
     clips, total, norm, duck = collect(c, req)
+    if not req.get("mix"):
+        for cid in req.get("chapter_ids") or [req["chapter_id"]]:
+            ch = c.chapters[cid]
+            for sh in ch.storyboard:
+                if req.get("shot_id") and sh.id != req["shot_id"]:
+                    continue
+                if req.get("segment_id") and sh.segment_id != req["segment_id"]:
+                    continue
+                if not sh.asset_id and not any(
+                    clip.shot_id == sh.id and clip.track == "V1" and clip.asset_id
+                    for clip in ch.timeline.clips
+                ):
+                    raise StudioError("Cảnh thiếu hình: " + sh.description)
     setting = c.render
     audio_only = req.get("mix", False)
     width, height = setting.width, setting.height
@@ -462,6 +623,7 @@ def compile_render(w, c, req, tmp):
     ]
     graph = []
     audio = []
+    speech = []
     music = []
     idx = 0
     video = "base"
@@ -513,7 +675,14 @@ def compile_render(w, c, req, tmp):
                 t = min(d, cl.fade_out_ms / 1000)
                 filters += f",afade=t=out:st={d - t}:d={t}"
             graph.append(filters + f",adelay={cl.start_ms}:all=1[a{idx}]")
-            (music if cl.track == "A5" else audio).append(f"[a{idx}]")
+            bus = (
+                speech
+                if cl.track in ("A1", "A2")
+                else music
+                if cl.track == "A5"
+                else audio
+            )
+            bus.append(f"[a{idx}]")
         else:
             ww = max(2, round(width * cl.scale / 2) * 2)
             hh = max(2, round(height * cl.scale / 2) * 2)
@@ -544,16 +713,16 @@ def compile_render(w, c, req, tmp):
             + f"amix=inputs={len(labels)}:normalize=0:duration=longest,apad=whole_dur={duration}[{label}]"
         )
 
-    if duck and audio and music:
-        mix(audio, "speech")
+    if duck and speech and music:
+        mix(speech, "speech")
         mix(music, "bed")
         graph += [
             "[speech]asplit=2[side][foreground]",
             "[bed][side]sidechaincompress=threshold=0.03:ratio=6[quietbed]",
         ]
-        audio = ["[quietbed]", "[foreground]"]
+        audio += ["[quietbed]", "[foreground]"]
     else:
-        audio += music
+        audio += speech + music
     if audio:
         mix(audio, "mixed")
     else:

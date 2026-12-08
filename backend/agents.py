@@ -272,6 +272,9 @@ def context(c, cid, seg, selection):
     clips = [cl for cl in ch.timeline.clips if not seg or cl.segment_id == seg]
     return dict(
         visual_style=ch.style or c.metadata.visual_style,
+        storyboard=[
+            sh.model_dump() for sh in ch.storyboard if not seg or sh.segment_id == seg
+        ][:16],
         voices={
             k: v.model_dump()
             for k, v in c.voices.items()
@@ -310,6 +313,7 @@ def context(c, cid, seg, selection):
                 id=s.id,
                 title=s.title,
                 stage=s.stage,
+                beats=[b.model_dump() for b in s.beats[:16]],
                 lines=[
                     {"id": l.id, "speaker": l.speaker, "text": l.text[:240]}
                     for l in s.lines[:12]

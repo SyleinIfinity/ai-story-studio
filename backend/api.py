@@ -487,7 +487,11 @@ def chapter(
             timeline.build(p, c, req.chapter_id, action == "audio-build")
 
     if action == "quality":
-        return {"warnings": timeline.issues(w, w.load()[1], req.chapter_id)}
+        content = w.load()[1]
+        return {
+            "warnings": timeline.issues(w, content, req.chapter_id),
+            "blockers": timeline.blockers(w, content, req.chapter_id),
+        }
     if action == "otio":
         return timeline.export_otio(w, w.load()[1], req.chapter_id)
     w.mutate(update, req.revision)
@@ -724,12 +728,13 @@ class TaskRequest(Model):
     stage: str = ""
     shot_id: str = ""
     provider: Literal[
-        "codex", "agy", "mock", "local", "google", "piper", "free-tts"
+        "codex", "agy", "mock", "local", "google", "piper", "free-tts", "vieneu"
     ] = "codex"
     role: Role = "story"
     model: str = Field("", max_length=120)
     instruction: str = Field("", max_length=10000)
     selection: str = Field("", max_length=12000)
+    shot_filter: Literal["needed", "missing", "outdated"] = "needed"
     media: Literal["image", "tts"] = "tts"
     category: Category = "illustrations"
     profile_id: str = ""

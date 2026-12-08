@@ -90,7 +90,8 @@ class Metadata(Model):
     instructions: str = ""
     visual_style: str = "Minh họa điện ảnh"
     image_provider: Literal["auto", "codex", "agy", "flow"] = "auto"
-    speech_provider: Literal["auto", "local", "free-tts", "piper"] = "auto"
+    pacing: Literal["slow", "balanced", "fast"] = "balanced"
+    speech_provider: Literal["auto", "local", "free-tts", "piper", "vieneu"] = "auto"
     visual_quality: str = Field("", max_length=500)
     level: Literal["illustrated", "motion", "cinematic"] = "motion"
 
@@ -117,12 +118,19 @@ class Line(Model):
     pause_ms: int = Field(250, ge=0, le=60000)
 
 
+class Beat(Model):
+    id: Id = Field(default_factory=uid)
+    purpose: str
+    line_ids: list[Id] = Field(min_length=1)
+
+
 class Segment(Model):
     id: Id = Field(default_factory=uid)
     title: str
     stage: str = "Mở đầu"
     manuscript: str = ""
     lines: list[Line] = []
+    beats: list[Beat] = []
     characters: list[Id] = []
     backgrounds: list[Id] = []
     emotion: str = ""
@@ -136,6 +144,7 @@ class Segment(Model):
 
 
 class Voice(Model):
+    vieneu_voice: str = ""
     name: str = "Kore"
     style: str = ""
     speed: float = Field(1, ge=0.5, le=2)
@@ -160,6 +169,12 @@ class Asset(Model):
 
 
 class Shot(Model):
+    beat_id: str = ""
+    line_id: str = ""
+    word_offset: int | None = Field(None, ge=0)
+    offset_ms: int | None = Field(None, ge=0)
+    timing: Literal["estimated", "line", "word", "manual"] = "estimated"
+    references: list[Id] = []
     method: Literal["static", "motion", "video"] = "motion"
     id: Id = Field(default_factory=uid)
     segment_id: Id
@@ -201,6 +216,9 @@ class Clip(Model):
     caption_source: Literal["estimated", "espeak", "whisper"] = "estimated"
     caption_uncertain: bool = False
     caption_basis: str = ""
+    cue_line_id: str = ""
+    cue_offset_ms: int = Field(0, ge=0)
+    manual_timing: bool = False
     subtitle_position: Literal["top", "middle", "bottom"] = "bottom"
     x: float = Field(0, ge=0, le=1)
     y: float = Field(0, ge=0, le=1)
@@ -238,10 +256,22 @@ class Chapter(Model):
             [s.id for s in self.segments],
             [l.id for s in self.segments for l in s.lines],
             [s.id for s in self.storyboard],
+            [b.id for s in self.segments for b in s.beats],
             [c.id for c in self.timeline.clips],
         ):
             if len(ids) != len(set(ids)):
                 raise ValueError("Trùng mã định danh trong chương.")
+        for seg in self.segments:
+            line_ids = {line.id for line in seg.lines}
+            if any(not set(b.line_ids) <= line_ids for b in seg.beats):
+                raise ValueError(
+                    "Nhịp truyện tham chiếu lời đọc không thuộc phân đoạn."
+                )
+            for shot in (sh for sh in self.storyboard if sh.segment_id == seg.id):
+                if (shot.line_id and shot.line_id not in line_ids) or (
+                    shot.beat_id and shot.beat_id not in {b.id for b in seg.beats}
+                ):
+                    raise ValueError("Mốc cảnh quay không thuộc phân đoạn.")
         return self
 
 

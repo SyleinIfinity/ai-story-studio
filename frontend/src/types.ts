@@ -22,6 +22,7 @@ export interface Line {
 export interface Segment extends Ref {
   stage: string
   manuscript: string
+  beats?: { id: string; purpose: string; line_ids: string[] }[]
   lines: Line[]
   visual_cues: string
   audio_cues: string
@@ -37,6 +38,7 @@ export interface Profile {
   references: string[]
 }
 export interface Clip {
+  manual_timing?: boolean
   caption_source?: string
   caption_uncertain?: boolean
   subtitle_position?: 'top' | 'middle' | 'bottom'
@@ -65,6 +67,11 @@ export interface Clip {
   scale: number
 }
 export interface Shot {
+  word_offset?: number | null
+  beat_id?: string
+  line_id?: string
+  offset_ms?: number | null
+  timing?: string
   method?: string
   id: string
   segment_id: string
@@ -115,6 +122,7 @@ export interface Meta {
   restrictions: string
   instructions: string
   image_provider?: string
+  pacing?: string
   speech_provider?: string
   visual_quality?: string
   visual_style: string
@@ -143,7 +151,10 @@ export interface Content {
   backgrounds: Profile[]
   bible: { entries: Record<string, string> }
   state: { entries: Record<string, string> }
-  voices: Record<string, { name: string; style: string; speed: number }>
+  voices: Record<
+    string,
+    { name: string; style: string; speed: number; vieneu_voice?: string }
+  >
   assets: Asset[]
   chapters: Record<string, Chapter>
   render: { width: number; height: number; fps: number; crf: number }
@@ -194,6 +205,9 @@ export interface Home {
     google: string
     whisper: boolean
     whisper_error?: string
+    vieneu: boolean
+    vieneu_version: string
+    vieneu_voices: Record<string, string>
     piper: boolean
     piper_voices: string[]
     free_tts: boolean

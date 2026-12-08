@@ -41,6 +41,19 @@ export function AssetPreview({ a }: { a: Asset }) {
     <audio controls src={url} />
   )
 }
+function preferredSpeech(d: ReturnType<typeof useDesk>) {
+  const selected = d.w.content.metadata.speech_provider
+  if (selected && selected !== 'auto') return selected
+  if (d.home.settings.provider === 'mock') return 'local'
+  if (d.w.project.language === 'Tiếng Việt') {
+    return d.home.media_policy.vieneu &&
+      d.w.content.voices.narrator?.vieneu_voice
+      ? 'vieneu'
+      : ''
+  }
+  return d.home.media_policy.free_tts ? 'free-tts' : 'piper'
+}
+
 export function Production() {
   const d = useDesk(),
     audio = d.mod === 'audio',
@@ -190,7 +203,103 @@ export function Production() {
                   <details className="row-detail" key={sh.id}>
                     <summary>
                       Cảnh {i + 1} · {sh.description}
+                      {!sh.asset_id
+                        ? ' · Thiếu hình'
+                        : d.w.outdated.includes(sh.asset_id)
+                          ? ' · Cần cập nhật'
+                          : ''}
                     </summary>
+                    <Field label="Nhịp truyện">
+                      <select
+                        value={sh.beat_id || ''}
+                        onChange={(e) =>
+                          editShot(sh.id, {
+                            beat_id: e.target.value,
+                            line_id: '',
+                            offset_ms: null,
+                          })
+                        }
+                      >
+                        <option value="">Chọn nhịp truyện</option>
+                        {d.ch.segments
+                          .find((s) => s.id === sh.segment_id)
+                          ?.beats?.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.purpose}
+                            </option>
+                          ))}
+                      </select>
+                    </Field>
+                    <Field label="Bắt đầu theo lời đọc">
+                      <select
+                        value={sh.line_id || ''}
+                        onChange={(e) =>
+                          editShot(sh.id, {
+                            line_id: e.target.value,
+                            offset_ms: null,
+                          })
+                        }
+                      >
+                        <option value="">Theo nhịp truyện hoặc ước tính</option>
+                        {d.ch.segments
+                          .find((s) => s.id === sh.segment_id)
+                          ?.lines.map((l) => (
+                            <option key={l.id} value={l.id}>
+                              {l.text.slice(0, 65)}
+                            </option>
+                          ))}
+                      </select>
+                    </Field>
+                    <div className="pair">
+                      <Field label="Mốc thủ công trong phân đoạn (ms)">
+                        <input
+                          type="number"
+                          min="0"
+                          placeholder="Tự động"
+                          value={sh.offset_ms ?? ''}
+                          onChange={(e) =>
+                            editShot(sh.id, {
+                              offset_ms:
+                                e.target.value === ''
+                                  ? null
+                                  : Number(e.target.value),
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field label="Vị trí ký tự đầu từ trong lời đọc">
+                        <input
+                          type="number"
+                          min="0"
+                          disabled={!sh.line_id && !sh.beat_id}
+                          placeholder="Đầu câu"
+                          value={sh.word_offset ?? ''}
+                          onChange={(e) =>
+                            editShot(sh.id, {
+                              word_offset:
+                                e.target.value === ''
+                                  ? null
+                                  : Number(e.target.value),
+                            })
+                          }
+                        />
+                      </Field>
+                    </div>
+                    {sh.timing && (
+                      <small>
+                        Mốc dựng ·{' '}
+                        {
+                          (
+                            {
+                              estimated: 'Ước tính',
+                              line: 'Theo lời đọc',
+                              word: 'Theo từ',
+                              manual: 'Thủ công',
+                            } as Record<string, string>
+                          )[sh.timing]
+                        }
+                      </small>
+                    )}
                     <Field label="Mô tả cảnh">
                       <input
                         value={sh.description}
@@ -214,7 +323,7 @@ export function Production() {
                           editShot(sh.id, { asset_id: e.target.value })
                         }
                       >
-                        <option value="">Theo phân đoạn</option>
+                        <option value="">Chưa có hình</option>
                         {assets.map((a) => (
                           <option value={a.id} key={a.id}>
                             {a.title}
@@ -490,6 +599,20 @@ export function Production() {
         {tab === 'options' &&
           (audio ? (
             <>
+              <Field label="Nhịp kể">
+                <select
+                  value={d.w.content.metadata.pacing || 'balanced'}
+                  onChange={(e) =>
+                    d.edit((w) => {
+                      w.content.metadata.pacing = e.target.value
+                    })
+                  }
+                >
+                  <option value="slow">Chậm</option>
+                  <option value="balanced">Cân bằng</option>
+                  <option value="fast">Nhanh</option>
+                </select>
+              </Field>
               <Field label="Nguồn giọng đọc ưu tiên">
                 <select
                   value={d.w.content.metadata.speech_provider || 'auto'}
@@ -500,7 +623,8 @@ export function Production() {
                   }
                 >
                   <option value="auto">Tự chọn theo cấu hình</option>
-                  <option value="local">eSpeak NG</option>
+                  <option value="vieneu">VieNeu v3 Turbo · ngoại tuyến</option>
+                  <option value="local">eSpeak NG · chẩn đoán</option>
                   <option value="piper">Piper</option>
                   <option value="free-tts">Gemini TTS miễn phí</option>
                 </select>
@@ -518,10 +642,13 @@ export function Production() {
                   d.edit((w) => {
                     w.content.voices[p.id] = { ...v, ...data }
                   })
+                const source = preferredSpeech(d)
+                const neural = !source || source === 'vieneu'
                 const sample = d.tasks.find(
                   (t) =>
                     t.kind === 'voice-preview' &&
                     t.params.profile_id === p.id &&
+                    t.params.provider === (source || 'vieneu') &&
                     t.result?.asset_id,
                 )
                 return (
@@ -529,13 +656,37 @@ export function Production() {
                     <h3>{p.name}</h3>
                     <div className="pair">
                       <Field label="Giọng đọc">
-                        <input
-                          list="voices"
-                          value={v.name}
-                          onChange={(e) => set({ name: e.target.value })}
-                        />
+                        {neural ? (
+                          <select
+                            value={v.vieneu_voice || ''}
+                            onChange={(e) =>
+                              set({ vieneu_voice: e.target.value })
+                            }
+                          >
+                            <option value="">Chọn giọng VieNeu</option>
+                            {Object.entries(
+                              d.home.media_policy.vieneu_voices || {},
+                            ).map(([id, label]) => (
+                              <option key={id} value={id}>
+                                {label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            list="voices"
+                            value={v.name}
+                            onChange={(e) => set({ name: e.target.value })}
+                          />
+                        )}
                       </Field>
-                      <Field label="Tốc độ giọng cục bộ">
+                      <Field
+                        label={
+                          neural
+                            ? 'Tốc độ phát trên timeline'
+                            : 'Tốc độ giọng cục bộ'
+                        }
+                      >
                         <input
                           type="number"
                           min=".5"
@@ -548,6 +699,8 @@ export function Production() {
                     </div>
                     <Field label="Phong cách đọc">
                       <input
+                        disabled={neural}
+                        placeholder={neural ? 'Theo giọng cài sẵn' : ''}
                         value={v.style}
                         onChange={(e) => set({ style: e.target.value })}
                       />
@@ -557,14 +710,16 @@ export function Production() {
                         d.run(() =>
                           d.task({
                             kind: 'voice-preview',
-                            provider: 'local',
+                            provider: source || 'vieneu',
                             profile_id: p.id,
                           }),
                         )
                       }
                     >
                       <Play />
-                      Nghe thử giọng cục bộ
+                      {source === 'free-tts'
+                        ? 'Nghe thử giọng Gemini miễn phí'
+                        : 'Nghe thử giọng cục bộ'}
                     </button>
                     {sample?.result?.asset_id && (
                       <audio
@@ -721,26 +876,19 @@ function ProduceDialog({
     [scope, S] = useState('chapter'),
     [ids, I] = useState([d.cid]),
     [provider, P] = useState(() => {
-      const meta = d.w.content.metadata,
-        caps = d.home.media_policy
-      if (audio)
-        return meta.speech_provider && meta.speech_provider !== 'auto'
-          ? meta.speech_provider
-          : caps.free_tts
-            ? 'free-tts'
-            : caps.piper &&
-                Object.values(d.w.content.voices).length &&
-                Object.values(d.w.content.voices).every((v) =>
-                  caps.piper_voices.includes(v.name),
-                )
-              ? 'piper'
-              : 'local'
+      const meta = d.w.content.metadata
+      if (audio) return preferredSpeech(d)
       return meta.image_provider && meta.image_provider !== 'auto'
         ? meta.image_provider
-        : d.home.agents.codex.ready && d.home.settings.provider !== 'mock'
-          ? 'codex'
-          : 'flow'
+        : d.home.settings.provider === 'agy' && d.home.agents.agy.ready
+          ? 'agy'
+          : d.home.agents.codex.ready && d.home.settings.provider !== 'mock'
+            ? 'codex'
+            : d.home.agents.agy.ready && d.home.settings.provider !== 'mock'
+              ? 'agy'
+              : 'flow'
     }),
+    [shotFilter, filterShots] = useState('needed'),
     [force, F] = useState(false),
     [preview, V] = useState(false),
     [prompt, Q] = useState(''),
@@ -768,6 +916,8 @@ function ProduceDialog({
     d.run(async () => {
       if (rendering) {
         const q = await d.command('quality')
+        if (!audio && scope === 'chapter' && q.blockers?.length)
+          throw new Error(q.blockers.join('\n'))
         if (
           q.warnings.length &&
           !confirm(q.warnings.slice(0, 8).join('\n') + '\n\nTiếp tục kết xuất?')
@@ -779,6 +929,7 @@ function ProduceDialog({
         provider: rendering ? 'local' : provider,
         media: audio ? 'tts' : 'image',
         force,
+        shot_filter: shotFilter,
         mix: audio && rendering,
         preview,
         category: cat,
@@ -883,7 +1034,18 @@ function ProduceDialog({
               }}
             >
               {audio && (
-                <option value="local">Giọng đọc cục bộ · eSpeak NG</option>
+                <>
+                  <option value="" disabled>
+                    Chọn nguồn giọng sau khi nghe thử
+                  </option>
+                  <option value="vieneu">
+                    VieNeu v3 Turbo
+                    {d.home.media_policy.vieneu
+                      ? ' · ngoại tuyến'
+                      : ' · chưa cài'}
+                  </option>
+                  <option value="local">Giọng đọc cục bộ · eSpeak NG</option>
+                </>
               )}
               {audio && (
                 <option disabled={!d.home.media_policy.piper} value="piper">
@@ -918,6 +1080,16 @@ function ProduceDialog({
           </Field>
           {!audio && (
             <>
+              <Field label="Cảnh cần tạo">
+                <select
+                  value={shotFilter}
+                  onChange={(e) => filterShots(e.target.value)}
+                >
+                  <option value="needed">Thiếu hình hoặc cần cập nhật</option>
+                  <option value="missing">Chỉ cảnh thiếu hình</option>
+                  <option value="outdated">Chỉ cảnh cần cập nhật</option>
+                </select>
+              </Field>
               <Field label="Loại hình ảnh">
                 <select
                   value={cat}
@@ -1052,8 +1224,10 @@ function ProduceDialog({
           onClick={submit}
           disabled={
             (!rendering &&
-              ((provider === 'codex' && !d.home.agents.codex.ready) ||
+              (!provider ||
+                (provider === 'codex' && !d.home.agents.codex.ready) ||
                 (provider === 'agy' && !d.home.agents.agy.ready) ||
+                (provider === 'vieneu' && !d.home.media_policy.vieneu) ||
                 (provider === 'piper' && !d.home.media_policy.piper) ||
                 (provider === 'free-tts' && !d.home.media_policy.free_tts))) ||
             (scope === 'selected' && !ids.length) ||
@@ -1266,7 +1440,15 @@ export function Timeline({ audio }: { audio: boolean }) {
                     type="number"
                     step="any"
                     value={clip[k]}
-                    onChange={(e) => set({ [k]: +e.target.value })}
+                    onChange={(e) =>
+                      set({
+                        [k]: +e.target.value,
+                        ...(['V1', 'A3', 'A4', 'A5'].includes(clip.track) &&
+                        ['start_ms', 'duration_ms'].includes(k)
+                          ? { manual_timing: true }
+                          : {}),
+                      })
+                    }
                   />
                 </Field>
               ))}

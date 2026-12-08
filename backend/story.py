@@ -179,6 +179,8 @@ def accept(p, c, cid, proposal):
         ch.timeline.clips.append(
             Clip(
                 track=cue.track,
+                cue_line_id=cue.line_id,
+                cue_offset_ms=cue.offset_ms,
                 asset_id=cue.asset_id,
                 segment_id=cue.segment_id,
                 start_ms=min(x.start_ms for x in anchors) + cue.offset_ms,

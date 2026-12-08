@@ -11,7 +11,7 @@ AI Story Studio is a working local production application for Arch Linux. React 
 | Video | Storyboards, static and moving illustrations, imported motion clips, editable tracks, render previews, H.264/AAC output and OTIO export |
 | Project recovery | Atomic writes, snapshots, conflict detection, interrupted task recovery, moving and reopening workspaces |
 
-The current frontend production build succeeded and all 38 automated tests passed in 75.50 seconds on Arch Linux. The suite covers a Chromium workflow through playback and reopening, real FFmpeg rendering, workspace portability, provider failure paths, local Flow asset matching and targeted regeneration. It uses temporary folders and provider fixtures. Run the build and tests using the commands in the [README](README.md#samples-and-verification).
+The baseline frontend production build succeeded and all 38 baseline tests passed on Arch Linux. The suite covers a Chromium workflow through playback and reopening, real FFmpeg rendering, workspace portability, provider failure paths, local Flow asset matching and targeted regeneration. It uses temporary folders and provider fixtures. Run the build and tests using the commands in the [README](README.md#samples-and-verification).
 
 A separate live acceptance run produced the 67.075-second Vietnamese OneShot *Chiếc thẻ thư viện* at 1920 × 1080 and 30 fps. It used two Codex images, four offline speech files and 19 captions. Editing a caption, rendering again and reading back the OTIO export succeeded. Generated workspaces and outputs are kept outside this source repository. The bundled demo JSON files and school illustration support the sample workflow and tests.
 
@@ -24,6 +24,7 @@ A separate live acceptance run produced the 67.075-second Vietnamese OneShot *Ch
 | Google Flow | Manual browser generation with a local request queue. Batch estimates, approval, credit limits and matching downloaded media to shots are tested with local files. Live Flow generation and account balances were not tested. |
 | eSpeak NG | Verified offline Vietnamese speech and word-start events. Voice quality is synthetic. |
 | Gemini TTS Free Tier | Implemented a per-request check that the key belongs to a project with billing explicitly disabled. Blocking and PCM handling were tested with fixtures. Live synthesis remains unverified. |
+| VieNeu v3 Turbo | Offline CPU FP32 production adapter with preset discovery, persistent voice assignment, preview, per-line caching and cancellation. Human listening review is open. |
 | Piper | Optional local voice adapter. Vietnamese production quality remains unverified. |
 | Faster-Whisper | Vietnamese CPU INT8 inference, script matching, cached alignment and partial regeneration verified with real eSpeak audio. See measurements below. |
 | Mock provider | Explicit development and demo mode. Production has no automatic mock fallback. |
@@ -37,6 +38,31 @@ Existing assets and local processing take precedence. Subscription use requires 
 - Faster-Whisper 1.2.1 loaded the installed multilingual small model locally. CTranslate2 reported CPU `int8_float32`. PyAV 19.0.2 rejected the decoder argument used by this Faster-Whisper release. FFmpeg now supplies mono 16 kHz samples. The local speech detector, fixed-temperature decoding and word timestamps were exercised on an existing narration and five scene utterance versions.
 - Across 35.201 s of synthetic Vietnamese speech, decoding and inference took 34.313 s (RTF 0.975), or 48.229 s including worker startup and model loading. Normalized word edit distance was 97 across 102 script tokens (95.1% WER). For example, the model heard “Mình ơi” for “Minh ơi”. Fourteen matched tokens had comparable eSpeak onset events. Twelve were within 200 ms and median absolute error was 55 ms. These are synthesizer reference events for matched words only. Human-annotated acoustic accuracy remains unmeasured.
 - The final scene had four utterances and eight editable captions. One caption began at a matched Whisper timestamp. Seven had estimated starts, including interpolation from matched words. All were flagged for review and kept the script, punctuation and accents. All fit within two lines, 42 characters per line and 13.70 characters/s, with no overlap or speech-duration overrun. JSON/SRT/ASS export, manual editing, cache hits and regeneration of one changed line were exercised. eSpeak's own timing events remain preferable for its synthesized voices.
+
+## Production quality upgrade, 8 December 2026
+
+All 50 automated tests passed in 82.02 s. The production frontend built in 1.60 s. In a separate live Chromium run, Audio Studio reopened a copy of the new workspace, restored three assigned voices, listed 25 presets per speaker, played a newly generated voice preview, and displayed seven storyboard shots. The offline review page played and sought through all three MP4s and ten comparison WAVs.
+
+On a Core i5-10300H (4C/8T, AVX2, 15 GiB RAM), the isolated Python 3.12 runtime used ONNX Runtime 1.24.4. The application kept its own ONNX Runtime 1.32.0 and Faster-Whisper 1.2.1. SDK revision `e5013a1`, v3 Turbo backbone `b5daee7`, codec `ceff0d0`. Full revisions are pinned in `scripts/install-vieneu.sh`. The CPU lacks the upstream INT8 VNNI target. The GTX 1650 4 GiB GPU path remains unbenchmarked. The SDK, model and codec are Apache-2.0. Dependency notices are retained in the isolated installation, including ONNX Runtime (MIT) and soxr (LGPL-2.1-or-later). Offline generation was exercised in a network-isolated namespace.
+
+Five identical Vietnamese inputs covered narration, two speakers, a climax and mixed spelling, digits and English. Error counts use Levenshtein distance on Unicode word-character runs, NFC case-folded, with punctuation excluded, accents and literal numerals retained. This approximates Vietnamese syllable error, and includes ASR errors.
+
+| Engine | Generated seconds | Synthesis seconds | RTF | Peak RSS | Output | Edits / 114 |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| eSpeak NG | 35.72 | 0.26 | 0.007 | 56.6 MiB | 22.05 kHz, 1,575,564 bytes | 100 (87.7%) |
+| VieNeu v3 Turbo | 30.96 | 23.12 | 0.747 | 1,422 MiB | 48 kHz, 2,972,380 bytes | 20 (17.5%) |
+
+VieNeu startup added 3.12 s. eSpeak time includes per-utterance process startup. Both sets had zero full-scale clipped samples. VieNeu errors included 17 substitutions and three deletions. eSpeak had 94 substitutions, four deletions and two insertions. Clear natural-language VieNeu inputs scored 11/88 (12.5%). Names, regional dialogue and mixed spelling remain difficult. The sub-10% target is open. A larger multilingual Whisper checkpoint is a candidate for a future controlled ASR comparison. Sub-200 ms accuracy requires acoustic reference annotations. [Compatible medium model](https://huggingface.co/Systran/faster-whisper-medium)
+
+| Scene | Duration | Script tokens/min | Shots / distinct images | Caption starts from Whisper | Uncertain captions |
+| --- | ---: | ---: | --- | --- | --- |
+| Preserved eSpeak baseline | 21.20 s | 161 | 2 / 2 | 1 of 8 | 8 |
+| A, identical accepted lines | 14.41 s | 237 | 4 / 4 | 7 of 8 | 4 |
+| B, new seven-beat scene | 35.40 s | 225 | 7 / 7 | 15 of 19 | 13 |
+
+Both new renders were reopened, decoded and played in Chromium at 1080p30 H.264/AAC. A measured −15.88 LUFS / −1.47 dBTP. B measured −16.14 LUFS / −1.48 dBTP, with narration, dialogue, original school ambience, footsteps, hinge, chalk and suspense music on five editable tracks. The deliberately held opening in B lasts 7.24 s. Eight B captions exceed 17 characters/s. None overlap. With identical source WAVs, supplying the two local character names reduced B from 26/133 recognition edits to 20/133 (15.0%). The last line then began with the intended “Minh ơi”. Some names and the phrase “qua ô kính đi” remain misrecognized. In the chair shot the model composed the chairs in a corridor-like space. Check location continuity, regional diction, cue readability and subjective voice quality before release.
+
+The live image run submitted one Antigravity turn (capacity HTTP 503) and eight Codex image turns (seven accepted PNGs, one missing artifact). No cloud speech calls, paid API calls or purchases. The separate acceptance folder contains `review.html`, both editable workspaces, raw comparison WAVs, recognized words, per-shot timings and JSON/SRT/ASS. Cached realignment, isolated voice preview, single-line regeneration with unrelated original hashes intact and terminating a live offline worker passed. Downloaded weights and acceptance media are outside Git.
 
 ## Known issues and next review priorities
 

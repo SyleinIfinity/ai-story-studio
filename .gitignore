@@ -82,3 +82,11 @@ generated_images/
 *.onnx
 *.safetensors
 *.gguf
+
+# Optional local neural runtimes and exported weights
+/providers/vieneu-tts/
+/models/vieneu-tts/
+*.onnx_data
+*.onnx.data
+vieneu_backbone_shared.data
+vieneu_v3_heads.npz

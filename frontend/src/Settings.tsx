@@ -190,13 +190,23 @@ export function SettingsPanel({
               </span>
             ))}
           </div>
+          <p>
+            VieNeu v3 Turbo ·{' '}
+            {home.media_policy.vieneu
+              ? home.media_policy.vieneu_version +
+                ' · ' +
+                Object.keys(home.media_policy.vieneu_voices).length +
+                ' giọng ngoại tuyến'
+              : 'Chưa cài mô hình'}
+          </p>
           <h3>Chỉ sử dụng miễn phí và quyền lợi thuê bao hiện có</h3>
           <p>Giọng đọc eSpeak NG và phụ đề theo lời đọc xử lý trên máy.</p>
           <p>
             Faster-Whisper ·{' '}
             {home.media_policy.whisper
               ? 'Sẵn sàng'
-              : home.media_policy.whisper_error || 'Chưa cấu hình mô hình ngoại tuyến'}
+              : home.media_policy.whisper_error ||
+                'Chưa cấu hình mô hình ngoại tuyến'}
           </p>
           <p>
             Piper ·{' '}

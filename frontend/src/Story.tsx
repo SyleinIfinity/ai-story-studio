@@ -150,6 +150,76 @@ export function Story() {
                 />
               </Field>
               <LineList sid={s.id} />
+              <details>
+                <summary>Nhịp truyện · {s.beats?.length || 0}</summary>
+                {(s.beats || []).map((b) => (
+                  <div key={b.id} className="pair">
+                    <Field label="Diễn biến">
+                      <input
+                        value={b.purpose}
+                        onChange={(e) =>
+                          edit((w) => {
+                            w.content.chapters[cid].segments
+                              .find((x) => x.id === s.id)!
+                              .beats!.find((x) => x.id === b.id)!.purpose =
+                              e.target.value
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label="Các lời đọc trong nhịp">
+                      <select
+                        multiple
+                        value={b.line_ids}
+                        onChange={(e) => {
+                          const ids = Array.from(
+                            e.currentTarget.selectedOptions,
+                            (o) => o.value,
+                          )
+                          if (ids.length)
+                            edit((w) => {
+                              w.content.chapters[cid].segments
+                                .find((x) => x.id === s.id)!
+                                .beats!.find((x) => x.id === b.id)!.line_ids =
+                                ids
+                            })
+                        }}
+                      >
+                        {s.lines.map((l) => (
+                          <option key={l.id} value={l.id}>
+                            {l.text.slice(0, 65)}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  </div>
+                ))}
+                <button
+                  disabled={!s.lines.length}
+                  onClick={() =>
+                    edit((w) => {
+                      const seg = w.content.chapters[cid].segments.find(
+                        (x) => x.id === s.id,
+                      )!
+                      const line =
+                        seg.lines.find(
+                          (l) =>
+                            !(seg.beats || []).some((b) =>
+                              b.line_ids.includes(l.id),
+                            ),
+                        ) || seg.lines[0]
+                      seg.beats ||= []
+                      seg.beats.push({
+                        id: uid(),
+                        purpose: line.text.slice(0, 65),
+                        line_ids: [line.id],
+                      })
+                    })
+                  }
+                >
+                  <Plus /> Thêm nhịp truyện
+                </button>
+              </details>
               <JsonEdit
                 label="Thuộc tính phân đoạn"
                 value={s}

@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from . import free_tts
+from . import free_tts, vieneu
 
 from PIL import Image
 
@@ -163,7 +163,12 @@ def dependencies(c):
             profile.model_dump(exclude={"references"})
         )
     for cid, ch in c.chapters.items():
-        values["timeline:" + cid] = fingerprint(ch.timeline)
+        timeline_data = ch.timeline.model_dump()
+        for clip in timeline_data["clips"]:
+            for k in ("cue_line_id", "cue_offset_ms", "manual_timing"):
+                if not clip[k]:
+                    del clip[k]
+        values["timeline:" + cid] = fingerprint(timeline_data)
         values["style:" + cid] = (
             fingerprint(
                 [ch.style or c.metadata.visual_style, c.metadata.visual_quality]
@@ -172,9 +177,10 @@ def dependencies(c):
             else fingerprint(ch.style or c.metadata.visual_style)
         )
         for shot in ch.storyboard:
-            values[f"shot:{cid}:{shot.id}"] = fingerprint(
-                [shot.description, shot.prompt]
-            )
+            details = [shot.description, shot.prompt]
+            if shot.beat_id or shot.line_id or shot.references:
+                details += [shot.beat_id, shot.line_id, shot.references]
+            values[f"shot:{cid}:{shot.id}"] = fingerprint(details)
         for s in ch.segments:
             values[f"visual:{cid}:{s.id}"] = values["visual:" + s.id] = fingerprint(
                 [
@@ -186,12 +192,19 @@ def dependencies(c):
                     s.backgrounds,
                 ]
             )
+            values[f"scene:{cid}:{s.id}"] = fingerprint(
+                [s.visual_cues, s.time, s.weather, s.characters, s.backgrounds]
+            )
+            for beat in s.beats:
+                values[f"beat:{cid}:{beat.id}"] = fingerprint(
+                    [beat.purpose, beat.line_ids]
+                )
             for l in s.lines:
                 values[f"line:{cid}:{l.id}"] = values["line:" + l.id] = fingerprint(
                     [l.text, l.speaker, l.kind, l.emotion]
                 )
                 values["voice:" + l.speaker] = fingerprint(
-                    c.voices.get(l.speaker, Voice())
+                    voice_config(c.voices.get(l.speaker, Voice()))
                 )
     for a in c.assets:
         values["asset:" + a.id] = a.sha256
@@ -233,10 +246,20 @@ def piper_models():
     }
 
 
+def voice_config(voice):
+    return voice.model_dump(
+        exclude={"vieneu_voice"} if not voice.vieneu_voice else set()
+    )
+
+
 def capabilities():
+    neural = vieneu.installed()
     return {
         "tts": [free_tts.MODEL] if free_tts.configured() else [],
         "image": [],
+        "vieneu": bool(neural),
+        "vieneu_version": neural.get("version", ""),
+        "vieneu_voices": neural.get("voices", {}),
         "piper": bool(piper_models()),
         "piper_voices": list(piper_models()),
         "free_tts": free_tts.configured(),
@@ -313,20 +336,27 @@ def voice_sample(job, req):
     cache = w.path(".studio/cache/" + uid() + ".wav")
     cache.parent.mkdir(parents=True, exist_ok=True)
     try:
-        local_speech(
-            job,
-            cache,
-            (line or "Đây là giọng đọc thử cho câu chuyện của bạn.")[:220],
-            p.language,
-            voice,
-        )
+        sample = (line or "Đây là giọng đọc thử cho câu chuyện của bạn.")[:220]
+        provider = req.get("provider", "local")
+        if provider == "vieneu":
+            with vieneu.Worker(job) as worker:
+                worker.speak(cache, sample, voice.vieneu_voice)
+        elif provider == "piper":
+            piper_speech(job, cache, sample, voice)
+        elif provider == "free-tts":
+            free_tts.synthesize(cache, sample, voice.name)
+        elif provider == "local":
+            local_speech(job, cache, sample, p.language, voice)
+        else:
+            raise StudioError("Hãy chọn nguồn giọng đọc để nghe thử.")
         job.check()
         a = register(
             w,
             cache,
             "narration",
-            "Giọng thử · " + voice.name,
-            "local",
+            "Giọng thử · "
+            + (voice.vieneu_voice if provider == "vieneu" else voice.name),
+            provider,
             chapter_id=req["chapter_id"],
             parameters={"preview_speaker": speaker},
         )
@@ -349,7 +379,39 @@ def selected(p, c, req):
             yield cid, s
 
 
+def shot_prompt(content, chapter, segment, shot):
+    if shot.prompt and not (shot.beat_id or shot.line_id):
+        return shot.prompt
+    beat = next((b for b in segment.beats if b.id == shot.beat_id), None)
+    ids = set(beat.line_ids if beat else []) | {shot.line_id}
+    event = " ".join(line.text for line in segment.lines if line.id in ids)
+    traits = [
+        item.name + " " + json.dumps(item.traits, ensure_ascii=False)[:600]
+        for item in content.characters + content.backgrounds
+        if item.id in segment.characters + segment.backgrounds
+    ]
+    fields = [
+        shot.prompt or shot.description,
+        beat.purpose if beat else "",
+        event[:900],
+        chapter.style or content.metadata.visual_style,
+        content.metadata.visual_quality,
+        segment.time,
+        segment.weather,
+        segment.visual_cues[:400],
+        *traits[:8],
+    ]
+    return "\n".join(field for field in fields if field)
+
+
 def generate(job, req):
+    if req["provider"] == "vieneu":
+        with vieneu.Worker(job) as worker:
+            return _generate(job, req, worker)
+    return _generate(job, req)
+
+
+def _generate(job, req, worker=None):
     w = job.w
     p, c, _ = w.load()
     mode = req["media"]
@@ -359,8 +421,9 @@ def generate(job, req):
         raise StudioError("API trả phí bị khóa. Chưa xác nhận được gói miễn phí.")
     elif (
         (provider in ("codex", "agy") and mode != "image")
-        or provider not in ("local", "mock", "piper", "free-tts", "codex", "agy")
-        or (provider in ("local", "piper", "free-tts") and mode != "tts")
+        or provider
+        not in ("local", "mock", "piper", "free-tts", "codex", "agy", "vieneu")
+        or (provider in ("local", "piper", "free-tts", "vieneu") and mode != "tts")
     ):
         raise StudioError("Nhà cung cấp không tương thích.")
     work = [
@@ -399,13 +462,95 @@ def generate(job, req):
         raise StudioError("Không tìm thấy phân đoạn của cảnh quay.")
     made = []
     assets = c.assets[:]
-    for i, (cid, s, l) in enumerate(work):
-        job.update(f"{s.title} · {i + 1}/{len(work)}", i * 100 / len(work))
+    units = []
+    for cid, s, l in work:
+        planned = (
+            []
+            if l or profile or req.get("category", "illustrations") != "illustrations"
+            else [sh for sh in c.chapters[cid].storyboard if sh.segment_id == s.id]
+        )
+        units.extend((cid, s, l, sh) for sh in ([shot] if shot else planned or [None]))
+    # Resolve shot assignments before reserving or submitting any native image task.
+    if mode == "image":
+        by_id = {
+            a.id: a
+            for a in assets
+            if a.kind == "image" and (provider == "mock" or a.source != "mock")
+        }
+        pending = []
+        choice = req.get("shot_filter", "needed")
+        for row in units:
+            cid, seg, _, sh = row
+            category = req.get("category", "illustrations")
+            if sh:
+                a = by_id.get(sh.asset_id)
+            elif profile:
+                a = next(
+                    (
+                        by_id[k]
+                        for k in reversed(profile.references)
+                        if k in by_id and by_id[k].category == category
+                    ),
+                    None,
+                )
+            else:
+                a = next(
+                    (
+                        a
+                        for a in reversed(assets)
+                        if a.id in by_id
+                        and a.segment_id == seg.id
+                        and a.chapter_id == cid
+                        and a.category == category
+                        and not a.parameters.get("profile_id")
+                        and not a.parameters.get("shot_id")
+                    ),
+                    None,
+                )
+            present = bool(a and w.asset_path(a).is_file())
+            outdated = present and (
+                stale(a, current) or filehash(w.asset_path(a)) != a.sha256
+            )
+            if choice == "outdated" and not outdated or choice == "missing" and present:
+                continue
+            if (
+                present
+                and not outdated
+                and not (
+                    req.get("force") or req.get("prompt") or req.get("reference_ids")
+                )
+            ):
+                continue
+            pending.append(row)
+        units = pending
+        if provider in ("codex", "agy"):
+            book = c.production
+            count = sum(book.native_attempts.values()) + sum(
+                r["target"][-1] == "image" for r in book.requests
+            )
+            if count + len(units) > book.limits["images"]:
+                raise Waiting("Số cảnh cần tạo vượt hạn mức ảnh còn lại của dự án.")
+            for cid, seg, _, sh in units:
+                key = fingerprint(
+                    [
+                        cid,
+                        seg.id,
+                        sh.id if sh else "",
+                        profile.id if profile else "",
+                        req.get("category", "illustrations"),
+                    ]
+                )
+                if book.native_attempts.get(key, 0) >= book.limits["attempts"]:
+                    raise Waiting("Một cảnh đã đạt số lần thử của dự án.")
+    for i, (cid, s, l, shot) in enumerate(units):
+        job.update(f"{s.title} · {i + 1}/{len(units)}", i * 100 / len(units))
         keys = (
             [f"line:{cid}:{l.id}", "voice:" + l.speaker]
             if l
             else [
-                f"visual:{cid}:{s.id}",
+                f"scene:{cid}:{s.id}"
+                if shot and (shot.line_id or shot.beat_id)
+                else f"visual:{cid}:{s.id}",
                 "style:" + cid,
                 *["profile-traits:" + k for k in s.characters + s.backgrounds],
             ]
@@ -414,7 +559,20 @@ def generate(job, req):
             keys.append(f"shot:{cid}:{shot.id}")
         if profile:
             keys.append("profile-traits:" + profile.id)
-        references = list(req.get("reference_ids", []))
+        references = list(req.get("reference_ids", [])) + (
+            shot.references if shot else []
+        )
+        if shot and (shot.line_id or shot.beat_id):
+            beat = next((b for b in s.beats if b.id == shot.beat_id), None)
+            if beat:
+                keys.append(f"beat:{cid}:{beat.id}")
+            keys.extend(
+                f"line:{cid}:{ident}"
+                for ident in (
+                    [*beat.line_ids, shot.line_id] if beat else [shot.line_id]
+                )
+                if ident
+            )
         if not l and not profile:
             for referenced in c.characters + c.backgrounds:
                 if referenced.id in s.characters + s.backgrounds:
@@ -488,7 +646,7 @@ def generate(job, req):
             else:
                 prompt = (
                     req.get("prompt")
-                    or (shot.prompt if shot else "")
+                    or (shot_prompt(c, c.chapters[cid], s, shot) if shot else "")
                     or ". ".join(
                         filter(
                             None,
@@ -533,7 +691,16 @@ def generate(job, req):
                         p.language,
                         l.text,
                         l.emotion,
-                        voice.model_dump(),
+                        voice_config(voice),
+                        *(
+                            [
+                                worker.info.get("backbone"),
+                                worker.info.get("codec"),
+                                worker.info.get("version"),
+                            ]
+                            if worker
+                            else []
+                        ),
                     ]
                 )
             if (
@@ -543,15 +710,22 @@ def generate(job, req):
                 and w.asset_path(old).is_file()
                 and filehash(w.asset_path(old)) == old.sha256
             ):
-                if old.source in ("import", "flow"):
+                if old.source in ("import", "flow") and (
+                    not shot or shot.asset_id == old.id
+                ):
                     continue
                 same_request = (
                     old.source == provider
                     and old.parameters.get("prompt") == prompt
                     and references == old.parameters.get("references", [])
                 )
-                if same_request and (
-                    not l or old.parameters.get("speech_key", signature) == signature
+                if (
+                    (not shot or shot.asset_id == old.id)
+                    and same_request
+                    and (
+                        not l
+                        or old.parameters.get("speech_key", signature) == signature
+                    )
                 ):
                     continue
             if l:
@@ -586,7 +760,9 @@ def generate(job, req):
                     assets.append(a)
                     made.append(a.id)
                     continue
-                if provider == "free-tts":
+                if worker:
+                    metadata = worker.speak(cache, l.text, voice.vieneu_voice)
+                elif provider == "free-tts":
                     free_tts.synthesize(cache, prompt, voice.name)
                 elif provider == "piper":
                     piper_speech(job, cache, l.text, voice)

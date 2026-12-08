@@ -62,6 +62,13 @@ def cues(text, alignment, clip, duration, pause_ms=0):
         return []
     valid = alignment.get("script") == fingerprint(text)
     anchors = {w["offset"]: w["start_ms"] for w in alignment.get("words", []) if valid}
+    script_words = words(text)
+    suspect = set()
+    for diff in alignment.get("differences", []) if valid and script_words else []:
+        left, right = diff["script"]
+        suspect.update(w.start() for w in script_words[left:right])
+        if left == right:
+            suspect.add(script_words[min(left, len(script_words) - 1)].start())
     groups = []
     lines = []
     first = 0
@@ -104,7 +111,14 @@ def cues(text, alignment, clip, duration, pause_ms=0):
                 / max(1, right_pos - left_pos)
             )
         method = alignment["source"] if starts else "estimated"
-        uncertain = bool(alignment.get("differences")) or not starts
+        boundary = (
+            tokens[groups[index + 1][0]].start()
+            if index + 1 < len(groups)
+            else len(text)
+        )
+        uncertain = not starts or any(
+            m.start() <= offset < boundary for offset in suspect
+        )
         at = max(0, min(duration - len(groups) + index, at))
         if marks and at <= marks[-1][0]:
             at = min(duration, marks[-1][0] + 1)
@@ -162,11 +176,17 @@ def align(job, req):
     if not asset or asset.line_id not in lines:
         raise StudioError("Hãy chọn một lời đọc có tệp âm thanh.")
     original = lines[asset.line_id].text
+    segment = next(
+        s for s in ch.segments if any(l.id == asset.line_id for l in s.lines)
+    )
+    speakers = set(segment.characters) | {l.speaker for l in segment.lines}
+    names = [q.name[:64] for q in c.characters if q.id in speakers][:8]
     if filehash(w.asset_path(asset)) != asset.sha256:
         raise StudioError("Tệp âm thanh đã thay đổi. Hãy nhập lại tệp.")
     cache_key = fingerprint(
         [
             "word-observations-v3",
+            *([names] if names else []),
             asset.sha256,
             original,
             str(Path(model).resolve()),
@@ -180,7 +200,7 @@ def align(job, req):
     rc = job.process(
         [sys.executable, "-m", "backend.captions", model, str(w.asset_path(asset))],
         cwd=APP,
-        stdin=json.dumps({"text": original, "language": p.language}),
+        stdin=json.dumps({"text": original, "language": p.language, "names": names}),
         line=lambda s: response.append(s) if s.startswith('{"source"') else None,
     )
     if rc or not response:
@@ -247,6 +267,7 @@ if __name__ == "__main__":
     segments, _ = model.transcribe(
         decode_speech(Path(sys.argv[2])),
         word_timestamps=True,
+        hotwords=", ".join(params.get("names", [])) or None,
         language=lang,
         vad_filter=True,
         no_speech_threshold=None,
