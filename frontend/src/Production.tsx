@@ -599,6 +599,7 @@ export function Production() {
                 >
                   <option value="auto">Tự chọn theo kết nối</option>
                   <option value="codex">Codex</option>
+                  <option value="agy">Antigravity</option>
                   <option value="flow">Google Flow thủ công</option>
                 </select>
               </Field>
@@ -903,6 +904,11 @@ function ProduceDialog({
                 </option>
               )}
               {!audio && (
+                <option value="agy" disabled={!d.home.agents.agy.ready}>
+                  Ảnh Antigravity · hạn mức thuê bao
+                </option>
+              )}
+              {!audio && (
                 <option value="flow">Google Flow · chuẩn bị và nhập tệp</option>
               )}
               {d.home.settings.provider === 'mock' && (
@@ -1047,6 +1053,7 @@ function ProduceDialog({
           disabled={
             (!rendering &&
               ((provider === 'codex' && !d.home.agents.codex.ready) ||
+                (provider === 'agy' && !d.home.agents.agy.ready) ||
                 (provider === 'piper' && !d.home.media_policy.piper) ||
                 (provider === 'free-tts' && !d.home.media_policy.free_tts))) ||
             (scope === 'selected' && !ids.length) ||

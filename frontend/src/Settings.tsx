@@ -196,7 +196,7 @@ export function SettingsPanel({
             Faster-Whisper ·{' '}
             {home.media_policy.whisper
               ? 'Sẵn sàng'
-              : 'Chưa cấu hình mô hình ngoại tuyến'}
+              : home.media_policy.whisper_error || 'Chưa cấu hình mô hình ngoại tuyến'}
           </p>
           <p>
             Piper ·{' '}
@@ -210,8 +210,8 @@ export function SettingsPanel({
           </p>
           <p>Gemini TTS · {home.media_policy.google}</p>
           <p>
-            Ảnh Codex · kiểm tra hạn mức trước mỗi lần tạo. Ảnh Antigravity đang
-            chờ xác minh đầu ra. Video AI dùng Google Flow.
+            Ảnh Codex và Antigravity dùng hạn mức thuê bao. Ứng dụng kiểm tra
+            hạn mức trước mỗi lần tạo. Video AI dùng Google Flow.
           </p>
           <p>Mô phỏng chỉ hoạt động khi chọn Agent mô phỏng kiểm thử.</p>
         </>

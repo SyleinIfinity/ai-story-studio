@@ -32,6 +32,7 @@ from .models import (
     uid,
 )
 from .storage import (
+    Waiting,
     MEDIA_EXT,
     APP,
     Conflict,
@@ -227,6 +228,11 @@ def home():
     if settings.get("provider") == "gemini":
         settings["provider"] = "agy"
         settings["model"] = ""
+    whisper_error = ""
+    try:
+        whisper_ready = bool(captions.whisper_model())
+    except Waiting as exc:
+        whisper_ready, whisper_error = False, str(exc)
     return dict(
         recent=settings.get("recent", []),
         settings={
@@ -242,7 +248,8 @@ def home():
         ffprobe=bool(shutil.which("ffprobe")),
         media_policy={
             **media.capabilities(),
-            "whisper": bool(captions.whisper_model()),
+            "whisper": whisper_ready,
+            "whisper_error": whisper_error,
         },
         open=snapshot(workspace) if workspace else None,
     )

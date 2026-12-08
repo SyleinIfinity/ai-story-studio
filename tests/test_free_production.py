@@ -364,3 +364,137 @@ def test_flow_quote_does_not_reserve_and_approval_caps_total(scene):
     with pytest.raises(StudioError, match="số dư"):
         flow.prepare(w, c, q)
     assert not c.production.requests
+
+
+def test_whisper_discovery_respects_explicit_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("STORY_STUDIO_WHISPER_MODEL", raising=False)
+    monkeypatch.setattr(captions.importlib.util, "find_spec", lambda _: True)
+    default = tmp_path / ".local/share/AIStoryStudio/models/whisper-small"
+    explicit = tmp_path / "alternative"
+    assert captions.whisper_model() is None
+    for folder in (default, explicit):
+        folder.mkdir(parents=True)
+        for name in ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt"):
+            (folder / name).touch()
+    assert captions.whisper_model() == str(default)
+    monkeypatch.setenv("STORY_STUDIO_WHISPER_MODEL", str(explicit))
+    assert captions.whisper_model() == str(explicit)
+    (explicit / "vocabulary.txt").unlink()
+    with pytest.raises(Waiting, match="STORY_STUDIO_WHISPER_MODEL"):
+        captions.whisper_model()
+
+
+def test_caption_does_not_overrun_speech_or_drop_final_phrase():
+    script = "Đèn tắt. Lan đứng lại!"
+    observations = [
+        {"text": "Đèn", "start_ms": 1000, "end_ms": 1000},
+        {"text": "Lan", "start_ms": 1000, "end_ms": 1000},
+    ]
+    alignment = captions.match_script(script, observations)
+    result = captions.cues(
+        script, alignment, Clip(track="A1", duration_ms=1000), 1000, 900
+    )
+    assert [cue[2] for cue in result] == ["Đèn tắt.", "Lan đứng lại!"]
+    assert all(
+        0 <= at < at + length <= 1000 and uncertain
+        for at, length, _, _, uncertain in result
+    )
+    assert alignment["recognized"] == observations
+    assert result[0][0] + result[0][1] <= result[1][0]
+
+
+@pytest.mark.parametrize("remaining", [None, 0, -1])
+def test_agy_unknown_or_exhausted_quota(remaining, monkeypatch):
+    rows = (
+        []
+        if remaining is None
+        else [{"group": "Gemini Models", "remaining": remaining}]
+    )
+    monkeypatch.setattr(agents, "agy_quota", lambda: rows)
+    with pytest.raises(Waiting, match="hạn mức"):
+        native.check_agy_quota()
+
+
+def test_agy_503_and_unrelated_artifact(scene, tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    w, _ = scene
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(native, "DATA", tmp_path)
+    directory = tmp_path / ".gemini/antigravity-cli/brain" / str(uuid4())
+    directory.mkdir(parents=True)
+    Image.new("RGB", (16, 16)).save(directory / "previous.png")
+    job = Job(w, "media", {})
+
+    def process(args, **kwargs):
+        assert json.loads(args[args.index("--settings") + 1])["useG1Credits"] is False
+        kwargs["line"](
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": directory.name,
+                        "status": "SUCCESS",
+                        "response": "HTTP 503: No capacity",
+                    },
+                }
+            )
+        )
+        return 0
+
+    monkeypatch.setattr(job, "process", process)
+    dest = tmp_path / "result.png"
+    with pytest.raises(Waiting, match="503"):
+        native.agy_image(job, dest, "A corridor", [])
+    assert not dest.exists()
+
+
+def test_agy_imports_only_generated_original(scene, tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    w, _ = scene
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(native, "DATA", tmp_path)
+    directory = tmp_path / ".gemini/antigravity-cli/brain" / str(uuid4())
+    reference = tmp_path / "reference.jpg"
+    Image.new("RGB", (32, 24), "green").save(reference)
+    job = Job(w, "media", {})
+
+    def process(args, **kwargs):
+        uploads = directory / ".user_uploaded"
+        uploads.mkdir(parents=True)
+        (uploads / "input.jpg").write_bytes(reference.read_bytes())
+        (directory / "echo.jpg").write_bytes(reference.read_bytes())
+        Image.new("RGB", (32, 24), "red").save(directory / "generated.jpg")
+        kwargs["line"](
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {"conversation_id": directory.name, "status": "SUCCESS"},
+                }
+            )
+        )
+        return 0
+
+    monkeypatch.setattr(job, "process", process)
+    path, meta = native.agy_image(job, tmp_path / "cache.png", "Add fog", [reference])
+    assert (
+        path.suffix == ".jpg"
+        and path.read_bytes() == (directory / "generated.jpg").read_bytes()
+    )
+    assert meta["thread_id"] == directory.name
+
+
+def test_local_decoder_passes_mono_samples_to_whisper(tmp_path):
+    import wave
+    from array import array
+
+    pytest.importorskip("numpy")
+    path = tmp_path / "speech.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((2, 2, 8000, 0, "NONE", ""))
+        wav.writeframes(array("h", [1000, 1000] * 8000).tobytes())
+    samples = captions.decode_speech(path)
+    assert samples.shape == (16000,) and samples.dtype.name == "float32"
+    assert 0 < samples[8000] < 1

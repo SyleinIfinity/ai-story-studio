@@ -193,6 +193,7 @@ export interface Home {
   media_policy: {
     google: string
     whisper: boolean
+    whisper_error?: string
     piper: boolean
     piper_voices: string[]
     free_tts: boolean

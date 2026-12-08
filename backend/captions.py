@@ -2,10 +2,12 @@
 
 import difflib
 import importlib.util
-import math
+from bisect import bisect_left
+from time import perf_counter
 import json
 import os
 import re
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path
@@ -49,6 +51,7 @@ def match_script(text, recognized):
         "source": "whisper",
         "script": fingerprint(text),
         "words": timed,
+        "recognized": recognized,
         "differences": differences,
     }
 
@@ -79,13 +82,30 @@ def cues(text, alignment, clip, duration, pause_ms=0):
     if lines:
         groups.append((first, "\n".join(lines)))
     marks = []
-    for first, phrase in groups:
+    offsets = sorted(anchors)
+    for index, (first, phrase) in enumerate(groups):
         m = tokens[first]
         starts = [anchors[n] for n in range(m.start(), m.end()) if n in anchors]
         at = starts[0] if starts else round(duration * m.start() / max(1, len(text)))
+        if not starts and offsets:
+            right = bisect_left(offsets, m.start())
+            left_pos, left_ms = (
+                (offsets[right - 1], anchors[offsets[right - 1]]) if right else (0, 0)
+            )
+            right_pos, right_ms = (
+                (offsets[right], anchors[offsets[right]])
+                if right < len(offsets)
+                else (len(text), duration)
+            )
+            at = round(
+                left_ms
+                + (right_ms - left_ms)
+                * (m.start() - left_pos)
+                / max(1, right_pos - left_pos)
+            )
         method = alignment["source"] if starts else "estimated"
         uncertain = bool(alignment.get("differences")) or not starts
-        at = max(0, min(duration, at))
+        at = max(0, min(duration - len(groups) + index, at))
         if marks and at <= marks[-1][0]:
             at = min(duration, marks[-1][0] + 1)
             uncertain = True
@@ -95,28 +115,28 @@ def cues(text, alignment, clip, duration, pause_ms=0):
         end = marks[i + 1][0] if i + 1 < len(marks) else duration
         start = max(0, round((at - clip.source_in_ms) / clip.speed))
         stop = min(clip.duration_ms, round((end - clip.source_in_ms) / clip.speed))
-        if i == len(marks) - 1 and stop > start:
-            # Keep the measured onset. The display may extend into the following pause.
-            target_ms = math.ceil(len(phrase.replace("\n", " ")) * 1000 / 17)
-            stop += min(pause_ms, max(0, target_ms - (stop - start)))
         if stop > start:
             out.append((start, stop - start, phrase, method, uncertain))
     return out
 
 
 def whisper_model():
-    folder = os.environ.get("STORY_STUDIO_WHISPER_MODEL", "")
-    if (
-        folder
-        and Path(folder).is_absolute()
-        and all(
-            (Path(folder) / name).is_file()
-            for name in ("model.bin", "config.json", "tokenizer.json")
-        )
-        and importlib.util.find_spec("faster_whisper")
+    configured = os.environ.get("STORY_STUDIO_WHISPER_MODEL")
+    folder = (
+        Path(configured)
+        if configured is not None
+        else Path.home() / ".local/share/AIStoryStudio/models/whisper-small"
+    )
+    required = ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")
+    if not folder.is_absolute() or not all(
+        (folder / name).is_file() for name in required
     ):
-        return folder
-    return None
+        if configured is not None:
+            raise Waiting(
+                "STORY_STUDIO_WHISPER_MODEL phải trỏ đến thư mục mô hình tuyệt đối có đủ bốn tệp."
+            )
+        return None
+    return str(folder) if importlib.util.find_spec("faster_whisper") else None
 
 
 def align(job, req):
@@ -146,6 +166,7 @@ def align(job, req):
         raise StudioError("Tệp âm thanh đã thay đổi. Hãy nhập lại tệp.")
     cache_key = fingerprint(
         [
+            "word-observations-v3",
             asset.sha256,
             original,
             str(Path(model).resolve()),
@@ -154,7 +175,7 @@ def align(job, req):
         ]
     )
     if asset.parameters.get("alignment", {}).get("cache_key") == cache_key:
-        return {"asset_id": asset.id}
+        return {"asset_id": asset.id, "cached": True}
     response = []
     rc = job.process(
         [sys.executable, "-m", "backend.captions", model, str(w.asset_path(asset))],
@@ -173,7 +194,39 @@ def align(job, req):
         )
 
     w.mutate(attach, rev)
-    return {"asset_id": asset.id}
+    return {"asset_id": asset.id, "cached": False}
+
+
+def decode_speech(path):
+    import numpy as np
+    from .media import FORMATS, binary
+
+    pcm = subprocess.run(
+        [
+            binary("ffmpeg"),
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            FORMATS[path.suffix.lower()],
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout
+    return np.frombuffer(pcm, dtype="<f4")
 
 
 if __name__ == "__main__":
@@ -190,10 +243,20 @@ if __name__ == "__main__":
         "日本語": "ja",
         "中文": "zh",
     }.get(params["language"])
-    segments, _ = model.transcribe(sys.argv[2], word_timestamps=True, language=lang)
+    start = perf_counter()
+    segments, _ = model.transcribe(
+        decode_speech(Path(sys.argv[2])),
+        word_timestamps=True,
+        language=lang,
+        vad_filter=True,
+        no_speech_threshold=None,
+        temperature=0,
+    )
     observations = [
         dict(text=w.word, start_ms=round(w.start * 1000), end_ms=round(w.end * 1000))
         for s in segments
         for w in (s.words or [])
     ]
-    print(json.dumps(match_script(params["text"], observations), ensure_ascii=False))
+    result = match_script(params["text"], observations)
+    result["inference_seconds"] = round(perf_counter() - start, 3)
+    print(json.dumps(result, ensure_ascii=False))

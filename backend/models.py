@@ -89,7 +89,7 @@ class Metadata(Model):
     restrictions: str = ""
     instructions: str = ""
     visual_style: str = "Minh họa điện ảnh"
-    image_provider: Literal["auto", "codex", "flow"] = "auto"
+    image_provider: Literal["auto", "codex", "agy", "flow"] = "auto"
     speech_provider: Literal["auto", "local", "free-tts", "piper"] = "auto"
     visual_quality: str = Field("", max_length=500)
     level: Literal["illustrated", "motion", "cinematic"] = "motion"

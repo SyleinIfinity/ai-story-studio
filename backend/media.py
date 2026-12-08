@@ -358,8 +358,8 @@ def generate(job, req):
     if provider == "google":
         raise StudioError("API trả phí bị khóa. Chưa xác nhận được gói miễn phí.")
     elif (
-        (provider == "codex" and mode != "image")
-        or provider not in ("local", "mock", "piper", "free-tts", "codex")
+        (provider in ("codex", "agy") and mode != "image")
+        or provider not in ("local", "mock", "piper", "free-tts", "codex", "agy")
         or (provider in ("local", "piper", "free-tts") and mode != "tts")
     ):
         raise StudioError("Nhà cung cấp không tương thích.")
@@ -592,7 +592,7 @@ def generate(job, req):
                     piper_speech(job, cache, l.text, voice)
                 else:
                     alignment = local_speech(job, cache, l.text, p.language, voice)
-            elif provider == "codex":
+            elif provider in ("codex", "agy"):
                 from . import native
 
                 refs = [
@@ -625,11 +625,17 @@ def generate(job, req):
                         raise Waiting("Đã đạt hạn mức ảnh hoặc số lần thử của dự án.")
                     book.native_attempts[key] = book.native_attempts.get(key, 0) + 1
 
-                native.check_quota(native.subscription_limits())
+                if provider == "agy":
+                    native.check_agy_quota()
+                else:
+                    native.check_quota(native.subscription_limits())
+                job.check()
                 w.mutate(reserve)
-                metadata = native.image(
-                    job, cache, prompt, [w.asset_path(a) for a in refs]
-                )
+                paths = [w.asset_path(a) for a in refs]
+                if provider == "agy":
+                    cache, metadata = native.agy_image(job, cache, prompt, paths)
+                else:
+                    metadata = native.image(job, cache, prompt, paths)
             else:
                 with Image.open(APP / "frontend/public/art/corridor.webp") as im:
                     width, height = im.size
