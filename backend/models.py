@@ -158,12 +158,36 @@ class VoiceDirection(Model):
     phrases: list[PhraseDirection] = Field(default_factory=list, max_length=32)
 
 
+DialogueSource = Literal[
+    "narration",
+    "on_screen_dialogue",
+    "off_screen_dialogue",
+    "internal_thought",
+    "supernatural_impersonation",
+    "illusory_visual_performance",
+]
+AudioPerspective = Literal[
+    "",
+    "center",
+    "room_close",
+    "room_door_left",
+    "room_bed_right",
+    "outside_distant",
+    "bolt_resonance",
+]
+
+
 class Line(Model):
     id: Id = Field(default_factory=uid)
     kind: Literal["narration", "dialogue"] = "narration"
     speaker: str = "narrator"
+    actual_speaker: str = ""
+    apparent_speaker: str = ""
+    listener: str = ""
+    dialogue_source: DialogueSource = "narration"
     text: str = Field(min_length=1)
     emotion: str = ""
+    pause_before_ms: int = Field(0, ge=0, le=30000)
     pause_ms: int = Field(250, ge=0, le=60000)
     direction: VoiceDirection | None = None
 
@@ -230,6 +254,20 @@ class Shot(Model):
     segment_id: Id
     description: str = ""
     prompt: str = ""
+    narrative_purpose: str = ""
+    visible_characters: list[str] = Field(default_factory=list)
+    active_speaker: str = ""
+    apparent_speaker: str = ""
+    focus_subject: str = ""
+    framing: str = ""
+    camera_angle: str = ""
+    speaker_focus_x: float | None = Field(None, ge=0.0, le=1.0)
+    speaker_focus_y: float | None = Field(None, ge=0.0, le=1.0)
+    anticipation_ms: int = Field(0, ge=0, le=10000)
+    reaction_hold_ms: int = Field(0, ge=0, le=10000)
+    mouth_animation_enabled: bool = False
+    mouth_anchor: dict[str, float] | None = None
+    eye_anchor: dict[str, float] | None = None
     asset_id: str = ""
     effect: Effect = "zoom-in"
     duration_ms: int = Field(5000, ge=1, le=86400000)
@@ -270,6 +308,12 @@ class Clip(Model):
     cue_offset_ms: int = Field(0, ge=0)
     manual_timing: bool = False
     subtitle_position: Literal["top", "middle", "bottom"] = "bottom"
+    pan: float = Field(0.0, ge=-1.0, le=1.0)
+    perspective: AudioPerspective = ""
+    j_cut_ms: int = Field(0, ge=0, le=5000)
+    l_cut_ms: int = Field(0, ge=0, le=5000)
+    active_speaker: str = ""
+    focus_subject: str = ""
     x: float = Field(0, ge=0, le=1)
     y: float = Field(0, ge=0, le=1)
     scale: float = Field(1, gt=0, le=1)
@@ -282,6 +326,7 @@ class Timeline(Model):
     timing_hash: str = ""
     normalize: bool = False
     duck: bool = False
+    ending_hold_ms: int = Field(0, ge=0, le=15000)
 
 
 class RenderSettings(Model):

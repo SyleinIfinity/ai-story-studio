@@ -28,7 +28,9 @@ def shot_boundaries(shots, segment, speech, start, end):
             shot.timing = "manual"
         elif line_id in speech:
             clip, asset, text = speech[line_id]
-            at = clip.start_ms
+            at = start if (i == 0 and shot.word_offset is None) else clip.start_ms
+            if shot.anticipation_ms and i > 0:
+                at = max(start, at - shot.anticipation_ms)
             shot.timing = "line"
             if shot.word_offset is not None:
                 al = asset.parameters.get("alignment", {})
@@ -114,6 +116,8 @@ def build(p, c, cid, audio_only=False):
                 if prev
                 else Clip(track=TRACKS[line.kind], duration_ms=a.duration_ms)
             )
+            if getattr(line, "pause_before_ms", 0):
+                pos += int(line.pause_before_ms)
             cl.track = TRACKS[line.kind]
             cl.start_ms = pos
             cl.asset_id = a.id
@@ -261,6 +265,7 @@ def build(p, c, cid, audio_only=False):
         muted=old.muted,
         duck=old.duck,
         normalize=old.normalize,
+        ending_hold_ms=getattr(old, "ending_hold_ms", 0),
     )
 
 
@@ -475,6 +480,8 @@ def collect(c, req):
             raise StudioError("Phạm vi đã chọn chưa có clip đang bật.")
         begin = min(x.start_ms for x in clips) if req.get("segment_id") else 0
         end = max(x.start_ms + x.duration_ms for x in clips)
+        if not req.get("segment_id") and not req.get("shot_id") and getattr(tl, "ending_hold_ms", 0):
+            end += int(tl.ending_hold_ms)
         if req.get("shot_id"):
             shot = next((x for x in clips if x.shot_id == req["shot_id"]), None)
             if not shot:
@@ -669,6 +676,25 @@ def compile_render(w, c, req, tmp):
         ]
         if is_audio:
             filters = f"[{idx}:a]asetpts=PTS-STARTPTS,atempo={cl.speed},aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},volume={cl.volume}"
+            persp = getattr(cl, "perspective", "")
+            if persp == "outside_distant":
+                filters += ",highpass=f=320,lowpass=f=3000,aecho=0.8:0.75:65|115:0.22|0.12"
+            elif persp == "bolt_resonance":
+                filters += ",equalizer=f=240:t=q:w=1.2:g=2.4,lowpass=f=3800,aecho=0.85:0.7:28:0.16"
+            elif persp in ("room_close", "room_door_left", "room_bed_right"):
+                filters += ",highpass=f=80"
+            pan_val = float(getattr(cl, "pan", 0.0) or 0.0)
+            if abs(pan_val) >= 0.02:
+                # Mono-compatible equal-power stereo panning (-1.0 left .. +1.0 right)
+                import math
+                angle = (max(-1.0, min(1.0, pan_val)) + 1.0) * math.pi / 4.0
+                lg = math.cos(angle) * math.sqrt(2.0) / 2.0 + 0.25
+                rg = math.sin(angle) * math.sqrt(2.0) / 2.0 + 0.25
+                # Normalize so mono sum stays balanced
+                norm_k = 1.0 / max(lg, rg)
+                lg *= norm_k
+                rg *= norm_k
+                filters += f",pan=stereo|c0={lg:.4f}*c0+{lg*0.15:.4f}*c1|c1={rg:.4f}*c1+{rg*0.15:.4f}*c0"
             if cl.fade_in_ms:
                 filters += f",afade=t=in:d={min(d, cl.fade_in_ms / 1000)}"
             if cl.fade_out_ms:

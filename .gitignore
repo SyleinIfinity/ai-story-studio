@@ -1,6 +1,7 @@
 # Workspaces may have any name. Keep top-level directories opt-in so a copied
 # project, including its manuscript, cannot be added by a routine git add.
 /*/
+!/.agents/
 !/.github/
 !/backend/
 !/demo/

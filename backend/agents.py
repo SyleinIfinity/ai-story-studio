@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .media import binary
 from .models import Proposal, Session, Shot, now, uid
+from . import skills as skill_loader
 from .storage import (
     APP,
     DATA,
@@ -467,8 +468,14 @@ def execute(job, req):
     if role == "story":
         for key in ("assets", "voices", "clips"):
             ctx.pop(key)
+    loaded_skills, skill_block = skill_loader.role_guidance(
+        role, req.get("instruction", "")
+    )
+    director_prompt = (APP / f"prompts/{role}/director.txt").read_text()
+    if skill_block:
+        director_prompt = director_prompt.rstrip() + "\n\n" + skill_block
     prompt = (
-        (APP / f"prompts/{role}/director.txt").read_text()
+        director_prompt
         + "\n"
         + json.dumps(
             dict(
@@ -693,4 +700,5 @@ def execute(job, req):
         "selection": req.get("selection", ""),
         "template_version": 2,
         "provider": provider,
+        "loaded_skills": loaded_skills,
     }

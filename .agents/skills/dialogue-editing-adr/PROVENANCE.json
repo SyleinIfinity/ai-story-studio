@@ -1,0 +1,8 @@
+{
+  "skill": "dialogue-editing-adr",
+  "category": "audio",
+  "source_repo": "https://github.com/calesthio/generative-media-skills",
+  "source_path": "skills/production/audio-craft/dialogue-editing-adr",
+  "source_revision": "8c85352d5d75d4dcbe58480bd138e37b9742bab1",
+  "license": "MIT"
+}

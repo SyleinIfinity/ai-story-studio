@@ -100,6 +100,24 @@ Each row includes one warm-up followed by three runs of five Vietnamese utteranc
 - Supports multi-take preview and comparison (`voice-preview` with `line_id`, `direction`, `takes`) and selective single-line regeneration without modifying existing audio assets or breaking legacy workspaces (`Line.direction` defaults to `None`).
 - Verified by `65 passed` in `.venv/bin/pytest -q` (including 6 new tests in `tests/test_voice_direction.py`) and clean `npm --prefix frontend run build`.
 
+## Filmmaking Skills & Complementary Local Toolchain
+
+- Installed **22 curated, audited filmmaking skills** into the canonical shared directory `.agents/skills/` (MIT + official `remotion-render`), with full provenance, pinned revisions, and licenses recorded in `docs/production/skills-registry.md` and routing/selection rules documented in `AGENTS.md`.
+- Verified live discovery of all 22 skills in both **Antigravity CLI (`1.5.27`)** and **Codex CLI (`0.174.0`)**, plus bounded headless role-based injection via `backend/skills.py` (`<= 3` skills / `<= 4200` chars per turn in `backend/agents.py`, read-only `GET /api/skills`, zero script execution, all sandbox/auth/quota guards preserved).
+- Verified all 4 bundled skill Python helper test suites (`measure_loudness`, `validate_captions`, `media_probe`, `normalize_qa_report`) and new `tests/test_skills_integration.py`.
+- Evaluated complementary local tools:
+  - **Rhubarb Lip Sync `v1.14.0` (MIT):** Installed in `~/.local/share/AIStoryStudio/providers/rhubarb-lip-sync/` and verified with `-r phonetic -f json` on a real 48 kHz Vietnamese dialogue WAV from *Then Cửa Giữ Hồn* (`21` timed viseme cues `X, A..F`).
+  - **Remotion:** Verified free commercial license eligibility for individuals/teams ≤ 3 and compatibility with Node 26 / React / TS; kept optional alongside the primary FFmpeg renderer.
+  - **ACE-Step 1.5 (MIT):** Evaluated for GTX 1650 4 GB VRAM (Tier 1 heavy CPU offload + INT8, multi-minute generation); not installed yet.
+- Completed a read-only skills-driven production quality review and prioritized improvement plan for *Then Cửa Giữ Hồn* in `docs/production/then-cua-giu-hon-quality-review.md`.
+
+## Cinematic Production Upgrade V2 (9 December 2026)
+
+- **Headless Skill Excerpt Prioritization (`backend/skills.py`):** Upgraded `extract_excerpt()` to prioritize operational headings (checklists, diagnostics, constraints, workflows) within the bounded `<= 4200` char budget instead of naive prefix truncation.
+- **Active Speaker Focus & Rhubarb Limited 2D Animation (`backend/lipsync.py`, `backend/animator.py`, `backend/models.py`, `backend/api.py`, `frontend/src/types.ts`):** Added backward-compatible speaker/focus/animation fields on `Line`, `Shot`, `Clip`, and `Timeline`; integrated local Rhubarb Lip Sync `v1.14.0` (`-r phonetic -f json`, SHA-256 cached, `GET /api/lipsync/status`, `POST /api/lipsync/analyze`) with strict `should_animate_mouth()` guards blocking narration, off-screen speech, impersonations, and wrong characters; built a PIL+FFmpeg 2D limited-animation compositor painting skin/ink-matched cel-shaded visemes, natural blinking, breathing, and directional speaker focus prior to camera cropping (`0 px` drift).
+- **Cinematic Timing, Spatial Stereo Sound & Captions (`backend/timeline.py`, `backend/captions.py`):** Added pre-speech anticipation (`pause_before_ms`, `anticipation_ms`), intentional closing hold (`ending_hold_ms`), mono-compatible equal-power stereo panning (`pan`), acoustic perspective DSP (`outside_distant`, `bolt_resonance`, `room_close`), balanced 2-line caption wrapping preventing orphan single-word second lines, and `audit_cues()` CPS verification.
+- **Verification:** **`75 passed`** in `.venv/bin/python -m pytest -q` (69 prior + 6 new tests in `tests/test_cinematic_v2.py`) and clean `npm --prefix frontend run build` (`tsc --noEmit && vite build`). Applied directly to *Then Cửa Giữ Hồn* V2 Pilot (Phases 0–11; full V2 speech replacement & render await human listening approval).
+
 ## Known issues and next review priorities
 
 1. Review live quota/error behavior when the account reaches its limit and test Flow downloads with an explicitly approved batch.

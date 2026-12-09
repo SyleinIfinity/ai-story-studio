@@ -1,0 +1,8 @@
+{
+  "skill": "remotion-render",
+  "category": "animation",
+  "source_repo": "https://github.com/remotion-dev/skills",
+  "source_path": "skills/remotion-render",
+  "source_revision": "95b307d6c8b2de01548b5c8f8a1e396c18c83bbd",
+  "license": "Remotion Skills (see remotion.dev/docs/license; free for individuals & teams <= 3)"
+}

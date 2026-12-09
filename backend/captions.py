@@ -57,6 +57,62 @@ def match_script(text, recognized):
     }
 
 
+def balance_two_lines(phrase: str, max_line: int = 42) -> str:
+    """Wrap a subtitle cue into 1 or 2 balanced lines without orphan single-word second lines."""
+    flat = " ".join(phrase.split())
+    if len(flat) <= max_line:
+        return flat
+    toks = flat.split(" ")
+    if len(toks) <= 2:
+        return flat
+    best = None
+    best_score = 1e9
+    for cut in range(1, len(toks)):
+        l1 = " ".join(toks[:cut])
+        l2 = " ".join(toks[cut:])
+        if len(l1) > max_line or len(l2) > max_line:
+            continue
+        # Penalize isolated single-word second line or first line
+        orphan_pen = 40 if len(toks[cut:]) == 1 else (18 if cut == 1 else 0)
+        # Prefer breaking right after punctuation or conjunction
+        punct_bonus = -10 if toks[cut - 1].endswith((",", ";", ":", "—", "…", ".", "?", "!")) else 0
+        diff = abs(len(l1) - len(l2))
+        score = diff + orphan_pen + punct_bonus
+        if score < best_score:
+            best_score = score
+            best = f"{l1}\n{l2}"
+    return best if best is not None else phrase
+
+
+def audit_cues(clips, target_cps: float = 17.0, max_cps: float = 20.0) -> dict:
+    """Audit subtitle reading speed (CPS) and orphan line breaks without altering script text."""
+    over_target = []
+    over_max = []
+    orphans = []
+    spoken = [cl for cl in clips if getattr(cl, "track", "") == "V4" and getattr(cl, "line_id", "") and getattr(cl, "text", "")]
+    for idx, cl in enumerate(spoken, 1):
+        dur_s = max(0.05, cl.duration_ms / 1000.0)
+        chars = len(cl.text.replace("\n", " ").strip())
+        cps = round(chars / dur_s, 2)
+        if cps > target_cps:
+            over_target.append({"index": idx, "line_id": cl.line_id, "cps": cps, "text": cl.text})
+        if cps > max_cps:
+            over_max.append({"index": idx, "line_id": cl.line_id, "cps": cps, "text": cl.text})
+        lines = cl.text.splitlines()
+        if len(lines) == 2 and len(lines[1].split()) == 1 and len(lines[0].split()) >= 3:
+            orphans.append({"index": idx, "line_id": cl.line_id, "text": cl.text})
+    return {
+        "total_spoken_cues": len(spoken),
+        "target_cps": target_cps,
+        "max_cps": max_cps,
+        "over_target_count": len(over_target),
+        "over_max_count": len(over_max),
+        "orphan_line_count": len(orphans),
+        "over_max": over_max,
+        "orphans": orphans,
+    }
+
+
 def cues(text, alignment, clip, duration, pause_ms=0):
     tokens = list(re.finditer(r"\S+", text))
     if not tokens:
@@ -131,7 +187,7 @@ def cues(text, alignment, clip, duration, pause_ms=0):
         start = max(0, round((at - clip.source_in_ms) / clip.speed))
         stop = min(clip.duration_ms, round((end - clip.source_in_ms) / clip.speed))
         if stop > start:
-            out.append((start, stop - start, phrase, method, uncertain))
+            out.append((start, stop - start, balance_two_lines(phrase), method, uncertain))
     return out
 
 

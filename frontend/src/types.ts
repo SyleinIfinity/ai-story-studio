@@ -106,6 +106,12 @@ export interface Clip {
   loop: boolean
   enabled: boolean
   text: string
+  pan?: number
+  perspective?: string
+  j_cut_ms?: number
+  l_cut_ms?: number
+  active_speaker?: string
+  focus_subject?: string
   x: number
   y: number
   scale: number
@@ -121,6 +127,20 @@ export interface Shot {
   segment_id: string
   description: string
   prompt: string
+  narrative_purpose?: string
+  visible_characters?: string[]
+  active_speaker?: string
+  apparent_speaker?: string
+  focus_subject?: string
+  framing?: string
+  camera_angle?: string
+  speaker_focus_x?: number | null
+  speaker_focus_y?: number | null
+  anticipation_ms?: number
+  reaction_hold_ms?: number
+  mouth_animation_enabled?: boolean
+  mouth_anchor?: Record<string, number> | null
+  eye_anchor?: Record<string, number> | null
   effect: string
   duration_ms: number
   asset_id: string
@@ -137,6 +157,7 @@ export interface Chapter {
     muted: string[]
     duck: boolean
     normalize: boolean
+    ending_hold_ms?: number
   }
 }
 export interface Asset {

@@ -1,0 +1,8 @@
+{
+  "skill": "sw-story-structure",
+  "category": "screenwriting",
+  "source_repo": "https://github.com/jtydhr88/screenwriting-skills",
+  "source_path": "plugins/screenwriting/skills/sw-story-structure",
+  "source_revision": "81110874ee98d4415f86efb8310e06b0e778e2d9",
+  "license": "MIT (skills) + NOTICE (source quotations)"
+}

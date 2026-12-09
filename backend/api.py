@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from filelock import FileLock, Timeout
 from pydantic import Field, ValidationError
 
-from . import compute, captions, flow, agents, media, story, tasks, timeline
+from . import compute, captions, flow, agents, lipsync, media, story, tasks, timeline
 from .models import (
     Category,
     Chapter,
@@ -731,6 +731,13 @@ def voice_direction_caps():
     return voice_direction.provider_capabilities()
 
 
+@app.get("/api/skills")
+def project_skills():
+    from . import skills
+
+    return {"skills": skills.catalog()}
+
+
 class SessionRequest(Model):
     role: Role
     provider: Provider
@@ -1047,6 +1054,47 @@ def restore(vid: Id, req: Restore):
             raise Conflict("Dự án đã thay đổi. Hãy tải lại.")
         w.restore(vid)
     return snapshot(w)
+
+
+@app.get("/api/lipsync/status")
+def lipsync_status():
+    return lipsync.status()
+
+
+class LipsyncAnalyze(Model):
+    asset_id: Id
+    character_id: str = ""
+    dialogue_source: str = "on_screen_dialogue"
+    actual_speaker: str = ""
+    apparent_speaker: str = ""
+    visible_characters: list[str] = Field(default_factory=list)
+    recognizer: Literal["phonetic", "pocketSphinx"] = "phonetic"
+
+
+@app.post("/api/lipsync/analyze")
+def lipsync_analyze(req: LipsyncAnalyze):
+    w = work()
+    _, c, _ = w.load()
+    asset = next((a for a in c.assets if a.id == req.asset_id and a.kind == "audio"), None)
+    if not asset:
+        raise StudioError("Không tìm thấy tệp âm thanh để phân tích khẩu hình.")
+    target = req.character_id or req.apparent_speaker or req.actual_speaker
+    allowed, reason = lipsync.should_animate_mouth(
+        dialogue_source=req.dialogue_source,
+        actual_speaker=req.actual_speaker or target,
+        apparent_speaker=req.apparent_speaker or target,
+        visible_characters=req.visible_characters or ([target] if target else []),
+        target_character=target,
+    )
+    if not allowed:
+        return {"animated": False, "guard_reason": reason, "mouthCues": []}
+    data = lipsync.analyze_wav(
+        w.asset_path(asset),
+        cache_dir=w.path(".studio/cache/lipsync"),
+        recognizer=req.recognizer,
+        character_id=target,
+    )
+    return {"animated": True, "guard_reason": reason, **data}
 
 
 import sys
