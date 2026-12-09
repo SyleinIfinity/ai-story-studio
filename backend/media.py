@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from . import free_tts, vieneu, voice_direction
+from . import free_tts, naming, vieneu, voice_direction
 
 from PIL import Image
 
@@ -107,17 +107,30 @@ def register(w, file, category, title, source, license="", existing=(), **kwargs
             "overlays",
             "effects",
             "thumbnails",
+            "compositions",
         )
         and kind == "audio"
     ):
         raise StudioError("Hãy chọn ảnh hoặc video.")
     ident = uid()
-    directory = "audio" if kind == "audio" else "visual"
-    rel = (
-        f"{directory}/{category}/{ident}{file.suffix.lower()}"
-        if category != "exports"
-        else f"output/{ident}.mp4"
-    )
+    rel_override = kwargs.pop("rel_path", "")
+    name_prefix = kwargs.pop("name_prefix", "")
+    name_take = kwargs.pop("take", None)
+    name_dt = kwargs.pop("dt", None)
+    if rel_override:
+        rel = rel_override
+    else:
+        rel = naming.canonical_asset_relpath(
+            category,
+            kind,
+            title or Path(file).stem,
+            file.suffix.lower(),
+            dt=name_dt,
+            workspace_root=w.root,
+            existing_paths=(a.path for a in existing),
+            prefix=name_prefix,
+            take=name_take,
+        )
     if kind == "image":
         with Image.open(file) as im:
             kwargs.setdefault("parameters", {}).update(
@@ -138,9 +151,22 @@ def register(w, file, category, title, source, license="", existing=(), **kwargs
     if reuse:
         rel = reuse.path
     else:
-        dest = w.path(rel)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(file, dest)
+        with w.mutex, w.lock():
+            if not rel_override:
+                rel = naming.canonical_asset_relpath(
+                    category,
+                    kind,
+                    title or Path(file).stem,
+                    file.suffix.lower(),
+                    dt=name_dt,
+                    workspace_root=w.root,
+                    existing_paths=(a.path for a in existing),
+                    prefix=name_prefix,
+                    take=name_take,
+                )
+            dest = w.path(rel)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(file, dest)
     return Asset(
         id=ident,
         title=title,
@@ -1097,6 +1123,11 @@ def _generate(job, req, worker=None):
             made.append(a.id)
         finally:
             cache.unlink(missing_ok=True)
+    if made:
+        w.checkpoint(
+            "audio" if mode == "tts" else "visual",
+            f"tao {len(made)} tai nguyen {mode} ({provider})",
+        )
     return {"assets": made}
 
 

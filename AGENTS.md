@@ -64,3 +64,27 @@ Apply this mandatory 7-step improvement loop to every major production stage (sc
 - Production rendering forbids silent fallback to rejected geometric procedural mouths (`forbid_procedural_fallback=True`).
 - Whenever canonical visual or animation standards change, invalidate incompatible derived caches (`animated_shots/`), rebuild affected footage, and verify neighboring shots for consistency.
 - Human review is a final creative gate (especially for subjective emotional speech), NEVER the primary defect discovery mechanism.
+
+## 6. Permanent Workspace Architecture, Native Local Git & Kdenlive Output Bundle
+
+These architectural rules apply to **every** AI Story Studio production workspace (not only *Then Cửa Giữ Hồn*):
+
+### 6.1 Native Local Git (Mandatory, Local-Only)
+- Every production workspace is its own independent local Git repository (`<workspace>/.git/`), strictly separate from the application source repository.
+- **Strictly Prohibited:** `git lfs`, configuring `git remote` on production workspaces, pushing production data to GitHub or any remote server, modifying global `~/.gitconfig`, or auto-running `git reset --hard`, `git clean -fdx`, history rewrites, or forced branch deletes.
+- **Automatic Checkpoints:** Group meaningful changes into descriptive local Git commits automatically (`story:`, `audio:`, `visual:`, `animation:`, `editing:`, `subtitles:`, `qa:`, `release:`). Never commit per keystroke; keep crash-safe autosave (`.studio/pending.json`) for uncommitted drafts.
+- **Working Branch Policy:** `main` holds stable production state. Isolate significant creative, audio, animation, fix, experimental, or migration work on semantic working branches (`work/story/...`, `work/audio/...`, `work/video/...`, `fix/...`, `experiment/...`, `migration/...`) and merge into `main` only after quality checks pass. Never silently pick a binary asset version on merge conflict.
+- **Safe Restoration & Quota Independence:** Restoring or reverting an older Git revision MUST be non-destructive (creating a protective checkpoint first when dirty) and MUST monotonically preserve `.studio/quota-ledger.json` (excluded from Git via `.gitignore` and `.git/info/exclude`) so rollback NEVER resets AI generation counters or quota history.
+
+### 6.2 Standardized Workspace Structure & Centralized Naming
+- Canonical layout: `story/`, `audio/`, `visual/`, `editing/` (including retained `editing/compositions/`), `production/`, `qa/`, `review/`, `output/`, `.studio/`, plus root `project.json`, `.gitignore`, `AGENTS.md`, `README.md`.
+- Do not create full-project version directories (`v2/`, `v2.1/`), nested permanent workspaces under `review/`, or copies of application scripts inside `production/`.
+- New media files MUST use centralized semantic naming (`backend/naming.py`): `noi-dung-HHhMM-DD-MM-YYYY.ext` (ASCII Vietnamese without diacritics, lowercase, hyphenated, 24h `Asia/Ho_Chi_Minh`, collision sequence `-02` before timestamp). Current editable config documents (`project.json`, `story/manuscript.md`, `editing/timeline.json`, etc.) keep stable non-timestamped paths.
+
+### 6.3 Mandatory 4-File Final Output Bundle (`output/`) & Editable Kdenlive Export
+- Every completed movie export MUST deliver all four validated files together in `output/` sharing one semantic stem and export timestamp, plus `output/bundle-manifest.json` recording the pre-render `input_git_commit`, output SHA-256 hashes, durations, and Kdenlive validation results:
+  1. `<stem>-HHhMM-DD-MM-YYYY.wav` (lossless master audio mix matching video duration)
+  2. `<stem>-HHhMM-DD-MM-YYYY.srt` (complete UTF-8 synchronized Vietnamese subtitles)
+  3. `<stem>-HHhMM-DD-MM-YYYY.mp4` (final rendered video)
+  4. `<stem>-HHhMM-DD-MM-YYYY.kdenlive` (genuinely editable multi-track Kdenlive 1.1 / MLT XML project with portable file-relative paths, `xml_retain=1` bin, independent audio/video/subtitle tracks, and retained shot compositions in `editing/compositions/` for any baked 2D character animation — NEVER a single flattened MP4)
+- Clearly distinguish headless MLT (`melt`) verification from interactive Kdenlive GUI verification.

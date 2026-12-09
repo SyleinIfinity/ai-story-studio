@@ -35,6 +35,7 @@ import { Welcome, CreateForm, Modal, studioIcons } from './ui'
 import { Story } from './Story'
 import { Production } from './Production'
 import { Assistant, Jobs } from './Assistant'
+import { HistoryPanel } from './HistoryPanel'
 import { SettingsPanel } from './Settings'
 import { Context, type Desk } from './context'
 
@@ -488,7 +489,8 @@ export default function App() {
       ['Đóng dự án', () => run(close), !w],
     ],
     'Chỉnh sửa': [
-      ['Khôi phục phiên bản', () => run(recovery), !w],
+      ['Lịch sử dự án (Git)', () => D('git-history'), !w],
+      ['Khôi phục bản sao lưu nhanh', () => run(recovery), !w],
       ['Tự động lưu', () => D('settings')],
     ],
     'Không gian làm việc': [
@@ -532,6 +534,7 @@ export default function App() {
             !w,
           )}
           {nav(<History />, 'Dự án gần đây', () => D('recent'))}
+          {w && nav(<History />, 'Lịch sử dự án (Git)', () => D('git-history'))}
           <div className="nav-label">Sản xuất</div>
           {(Object.keys(names) as Studio[]).map((k) => {
             const Icon = studioIcons[k]
@@ -783,6 +786,17 @@ export default function App() {
                 : 'Đã lưu dự án'
               : 'Chưa mở dự án'}
           </span>
+          {w && w.git && (
+            <span
+              style={{ cursor: 'pointer' }}
+              onClick={() => D('git-history')}
+              title="Mở lịch sử dự án (Git cục bộ)"
+            >
+              {w.git.initialized
+                ? `Git: ${w.git.branch}${w.git.short_commit ? ' @ ' + w.git.short_commit : ''}${w.git.clean ? '' : ` · ${w.git.pending_count} chưa lưu mốc`}`
+                : 'Git: Chưa khởi tạo'}
+            </span>
+          )}
           {w && w.outdated.length > 0 && (
             <span>{w.outdated.length} tài nguyên cần cập nhật</span>
           )}
@@ -897,6 +911,16 @@ export default function App() {
           ) : (
             <p>Hãy khởi chạy ứng dụng bằng launch.sh hoặc launch.bat.</p>
           )}
+        </Modal>
+      )}
+      {modal === 'git-history' && w && (
+        <Modal title="Lịch sử dự án (Git cục bộ)" close={() => D('')}>
+          <HistoryPanel
+            run={run}
+            notify={notify}
+            flushSave={save}
+            onWorkspaceReload={(ws) => enter(ws, mod)}
+          />
         </Modal>
       )}
       {(modal === 'versions' || modal === 'repair') && (

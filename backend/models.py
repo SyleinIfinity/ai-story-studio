@@ -41,6 +41,7 @@ Category = Literal[
     "overlays",
     "effects",
     "thumbnails",
+    "compositions",
     "mixes",
     "exports",
 ]

@@ -2,7 +2,7 @@ import hashlib
 import os
 import shutil
 from pathlib import Path
-from . import animator, captions, lipsync
+from . import animator, captions, git_service, kdenlive, lipsync, naming
 
 from .media import (
     FORMATS,
@@ -918,7 +918,7 @@ def _resolve_animated_shot_video(
     return cache_mp4
 
 
-def compile_render(w, c, req, tmp):
+def compile_render(w, c, req, tmp, animated_out=None):
     clips, total, norm, duck = collect(c, req)
     shots_by_key = {}
     lines_by_key = {}
@@ -1007,6 +1007,8 @@ def compile_render(w, c, req, tmp):
                 fps,
                 setting.crf,
             )
+            if animated_mp4 is not None and animated_out is not None:
+                animated_out[cl.id] = animated_mp4
         if animated_mp4 is not None:
             args += [
                 "-f",
@@ -1083,7 +1085,7 @@ def compile_render(w, c, req, tmp):
             if cl.fade_out_ms:
                 t = min(d, cl.fade_out_ms / 1000)
                 filters += f",afade=t=out:st={d - t}:d={t}"
-            graph.append(filters + f",adelay={cl.start_ms}:all=1[a{idx}]")
+            graph.append(filters + f",adelay={cl.start_ms}:all=1,asetpts=N/SR/TB[a{idx}]")
             bus = (
                 speech
                 if cl.track in ("A1", "A2")
@@ -1126,7 +1128,7 @@ def compile_render(w, c, req, tmp):
     def mix(labels, label):
         graph.append(
             "".join(labels)
-            + f"amix=inputs={len(labels)}:normalize=0:duration=longest,apad=whole_dur={duration}[{label}]"
+            + f"amix=inputs={len(labels)}:normalize=0:duration=longest,apad=whole_dur={duration},asetpts=N/SR/TB[{label}]"
         )
 
     if duck and speech and music:
@@ -1197,13 +1199,198 @@ def compile_render(w, c, req, tmp):
     return args, total
 
 
+def _app_git_revision():
+    import subprocess
+    from .storage import APP
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(APP), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def build_output_bundle_manifest(
+    w,
+    p,
+    c,
+    cid,
+    bundle,
+    *,
+    input_git_commit="",
+    input_git_branch="",
+    kd_export=None,
+    kd_validation=None,
+    mp4_duration_ms=0,
+    wav_duration_ms=0,
+):
+    deliverables = {}
+    all_present = True
+    for key in ("wav", "srt", "mp4", "kdenlive"):
+        rel = bundle[key]
+        fp = w.path(rel)
+        exists = fp.is_file()
+        size = fp.stat().st_size if exists else 0
+        sha = filehash(fp) if exists and size > 0 else ""
+        if not exists or (key != "srt" and size == 0):
+            all_present = False
+        row = {"path": rel, "exists": exists, "size_bytes": size, "sha256": sha}
+        if key == "mp4":
+            row["duration_ms"] = mp4_duration_ms
+        elif key == "wav":
+            row["duration_ms"] = wav_duration_ms
+        deliverables[key] = row
+
+    dur_diff = abs(int(mp4_duration_ms) - int(wav_duration_ms)) if (mp4_duration_ms and wav_duration_ms) else 0
+    dur_ok = dur_diff <= 350
+    kd_ok = bool(kd_validation and kd_validation.get("valid"))
+    valid = bool(all_present and dur_ok and kd_ok)
+
+    manifest = {
+        "schema_version": 1,
+        "project_id": p.id,
+        "title": p.title,
+        "chapter_id": cid,
+        "stem": bundle["stem"],
+        "timestamp_label": bundle["timestamp_label"],
+        "timestamp_iso": bundle["timestamp_iso"],
+        "input_git_commit": input_git_commit,
+        "input_git_branch": input_git_branch,
+        "app_revision": _app_git_revision(),
+        "style_id": c.metadata.style_id,
+        "animation_profile": c.metadata.animation_profile.model_dump(),
+        "render_settings": c.render.model_dump(),
+        "deliverables": deliverables,
+        "duration_diff_ms": dur_diff,
+        "duration_consistent": dur_ok,
+        "baked_effects": (kd_export or {}).get("baked_effects", []),
+        "kdenlive_summary": kd_export or {},
+        "kdenlive_validation": kd_validation or {},
+        "valid": valid,
+    }
+    atomic(w.path(bundle["manifest"]), encode(manifest))
+    return manifest
+
+
+def output_bundle_status(w):
+    """Inspect the current 4-file production output bundle in output/."""
+    from .storage import read_json
+
+    manifest_path = w.path("output/bundle-manifest.json")
+    if not manifest_path.is_file():
+        return {
+            "exists": False,
+            "valid": False,
+            "stem": "",
+            "timestamp_label": "",
+            "deliverables": {
+                k: {"path": "", "exists": False, "size_bytes": 0, "sha256": ""}
+                for k in ("wav", "srt", "mp4", "kdenlive")
+            },
+            "errors": ["Chưa có bộ 4 sản phẩm đầu ra trong output/."],
+        }
+    data = read_json(manifest_path)
+    errors = []
+    deliverables = data.get("deliverables", {})
+    for key in ("wav", "srt", "mp4", "kdenlive"):
+        row = deliverables.get(key, {})
+        rel = row.get("path", "")
+        if not rel or not w.path(rel).is_file():
+            row["exists"] = False
+            errors.append(f"Thiếu tệp đầu ra {key.upper()}: {rel or '(trống)'}")
+        else:
+            fp = w.path(rel)
+            row["exists"] = True
+            row["size_bytes"] = fp.stat().st_size
+            actual_sha = filehash(fp)
+            if row.get("sha256") and actual_sha != row["sha256"]:
+                row["modified_after_export"] = True
+                errors.append(f"Tệp {key.upper()} đã bị thay đổi sau khi xuất.")
+        deliverables[key] = row
+    kd_rel = (deliverables.get("kdenlive") or {}).get("path", "")
+    kd_live = (
+        kdenlive.validate_project(w.path(kd_rel), run_melt=False)
+        if kd_rel and w.path(kd_rel).is_file()
+        else {"valid": False, "errors": ["Thiếu tệp dự án Kdenlive."]}
+    )
+    kd_saved = data.get("kdenlive_validation") or {}
+    kd_ok = bool(kd_live.get("valid")) and bool(kd_saved.get("valid", True))
+    if not kd_live.get("valid"):
+        errors.extend(kd_live.get("errors") or ["Dự án Kdenlive thiếu tài nguyên tham chiếu."])
+    elif not kd_saved.get("valid", True):
+        errors.append("Dự án Kdenlive chưa vượt qua kiểm tra hợp lệ.")
+    return {
+        **data,
+        "exists": True,
+        "deliverables": deliverables,
+        "kdenlive_validation": {
+            **kd_saved,
+            "valid": kd_ok,
+            "missing_media": kd_live.get("missing_media", []),
+            "errors": list(dict.fromkeys((kd_saved.get("errors") or []) + (kd_live.get("errors") or []))),
+        },
+        "valid": len(errors) == 0 and bool(data.get("duration_consistent", True)),
+        "errors": errors,
+    }
+
+
+def export_kdenlive(w, p, c, cid, req=None, out_relpath=None, subtitle_relpath=None):
+    """Export a standalone editable `.kdenlive` project for a chapter without colliding sibling `.srt`."""
+    scope = dict(req or {"chapter_id": cid})
+    scope.setdefault("chapter_id", cid)
+    dt = naming.now_vn()
+    with w.mutex, w.lock():
+        if out_relpath:
+            kd_path = w.path(out_relpath)
+            srt_rel = subtitle_relpath
+        else:
+            # Reserve whole stem across .kdenlive and .srt atomically under lock!
+            stem_info = naming.bundle_filenames(p.title, dt=dt, output_dir=w.path("output"))
+            kd_path = w.path(stem_info["kdenlive"])
+            srt_rel = subtitle_relpath or stem_info["srt"]
+        clips, _, _, _ = collect(c, scope)
+        has_sub_cues = any(cl.track == "V4" and cl.text for cl in clips)
+        if not subtitle_relpath and has_sub_cues:
+            srt_path = w.path(srt_rel) if srt_rel else kd_path.with_suffix(".srt")
+            atomic(srt_path, subtitles(clips).encode("utf-8"))
+            subtitle_relpath = srt_path.relative_to(w.root).as_posix()
+        elif not subtitle_relpath:
+            subtitle_relpath = None
+        info = kdenlive.export_project(
+            w, p, c, scope, kd_path, subtitle_relpath=subtitle_relpath, dt=dt
+        )
+    validation = kdenlive.validate_project(kd_path)
+    return {**info, "validation": validation}
+
+
 def render(job, req):
     w = job.w
     p, c, rev = w.load()
+    mix = req.get("mix", False)
+    preview = req.get("preview", False)
+    is_final_bundle = (not mix) and (not preview) and (not req.get("shot_id")) and (not req.get("segment_id"))
+
+    # Capture clean pre-render Git input commit BEFORE rendering to avoid circular commit hashes!
+    input_git_commit = ""
+    input_git_branch = ""
+    if is_final_bundle and git_service.is_repo(w.root):
+        st_before = git_service.status(w.root)
+        if not st_before["clean"]:
+            w.checkpoint("editing", f"chot du lieu truoc khi ket xuat {naming.slugify_vn(p.title, max_len=36)}")
+            st_before = git_service.status(w.root)
+        input_git_commit = st_before["commit"]
+        input_git_branch = st_before["branch"]
+
     tmp = w.path(".studio/cache/" + uid())
     tmp.mkdir(parents=True)
     try:
-        args, total = compile_render(w, c, req, tmp)
+        animated_map = {}
+        args, total = compile_render(w, c, req, tmp, animated_out=animated_map)
 
         def progress(line):
             if line.startswith("out_time_us=") and line[12:].isdigit():
@@ -1212,7 +1399,40 @@ def render(job, req):
         if job.process(args, cwd=tmp, line=progress, log=True):
             raise StudioError("FFmpeg gặp lỗi. Xem nhật ký của tác vụ.")
         job.check()
-        mix = req.get("mix", False)
+
+        export_dt = naming.now_vn()
+        bundle = (
+            naming.bundle_filenames(p.title, dt=export_dt, output_dir=w.path("output"))
+            if is_final_bundle
+            else None
+        )
+
+        # For full final output bundle, also produce the synchronized lossless master WAV!
+        wav_asset = None
+        if is_final_bundle and bundle:
+            job.update("Đang kết xuất âm thanh master WAV", 92)
+            tmp_wav = tmp / "master-mix"
+            tmp_wav.mkdir(parents=True, exist_ok=True)
+            wav_req = {**req, "mix": True}
+            wav_args, _ = compile_render(w, c, wav_req, tmp_wav)
+            if job.process(wav_args, cwd=tmp_wav, log=True):
+                raise StudioError("FFmpeg gặp lỗi khi kết xuất âm thanh master WAV.")
+            job.check()
+            wav_asset = register(
+                w,
+                tmp_wav / "mix.wav",
+                "mixes",
+                f"Âm thanh master · {p.title}",
+                "ffmpeg",
+                chapter_id=req["chapter_id"],
+                rel_path=bundle["wav"],
+                parameters={
+                    "revision": rev,
+                    "bundle_stem": bundle["stem"],
+                    "input_git_commit": input_git_commit,
+                },
+            )
+
         path = tmp / ("mix.wav" if mix else "render.mp4")
         a = register(
             w,
@@ -1221,13 +1441,19 @@ def render(job, req):
             (
                 "Bản phối"
                 if mix
-                else ("Bản xem thử" if req.get("preview") else "Bản kết xuất")
+                else ("Bản xem thử" if preview else "Bản kết xuất")
             )
             + " · "
             + p.title,
             "ffmpeg",
             chapter_id=req["chapter_id"],
-            parameters={"revision": rev, "settings": c.render.model_dump()},
+            rel_path=(bundle["mp4"] if bundle else ""),
+            dt=export_dt,
+            parameters={
+                "revision": rev,
+                "settings": c.render.model_dump(),
+                **({"bundle_stem": bundle["stem"], "input_git_commit": input_git_commit} if bundle else {}),
+            },
         )
         measure = tmp / "levels.txt"
         if measure.exists():
@@ -1237,16 +1463,32 @@ def render(job, req):
             if peaks:
                 a.parameters["peak_db"] = float(peaks[-1])
         current = dependencies(c)
+        collected_clips = collect(c, req)[0]
         keys = [
             "timeline:" + k for k in (req.get("chapter_ids") or [req["chapter_id"]])
         ]
         keys += [
-            "asset:" + clip.asset_id for clip in collect(c, req)[0] if clip.asset_id
+            "asset:" + clip.asset_id for clip in collected_clips if clip.asset_id
         ]
         if not mix:
             keys += ["render-settings"]
         a.deps = {k: current[k] for k in keys if k in current}
-        w.mutate(lambda p, c: c.assets.append(a))
+        if wav_asset is not None:
+            wav_asset.deps = {k: current[k] for k in keys if k in current and k != "render-settings"}
+
+        def attach_outputs(proj, cont):
+            if wav_asset is not None:
+                cont.assets.append(wav_asset)
+            cont.assets.append(a)
+
+        w.mutate(attach_outputs)
+
+        # Write subtitles to editing/subtitles/ AND (for final bundle) synchronized output/<stem>.srt
+        srt_bytes = (
+            (tmp / "captions.srt").read_bytes()
+            if (tmp / "captions.srt").exists()
+            else subtitles(collected_clips).encode("utf-8")
+        )
         if (tmp / "captions.srt").exists():
             for ext in ("srt", "ass"):
                 atomic(
@@ -1255,11 +1497,49 @@ def render(job, req):
                 )
             atomic(
                 w.path(f"editing/subtitles/{a.id}.json"),
-                encode(
-                    [cl.model_dump() for cl in collect(c, req)[0] if cl.track == "V4"]
-                ),
+                encode([cl.model_dump() for cl in collected_clips if cl.track == "V4"]),
             )
-        return {"asset_id": a.id, "path": a.path, "duration_ms": a.duration_ms}
+
+        bundle_manifest = None
+        if is_final_bundle and bundle:
+            job.update("Đang xuất dự án Kdenlive và kiểm chứng bộ 4 tệp", 96)
+            atomic(w.path(bundle["srt"]), srt_bytes)
+            # Use the EXACT single snapshot (p, c) used for MP4 & WAV so concurrent edits never mix revisions!
+            kd_export = kdenlive.export_project(
+                w,
+                p,
+                c,
+                req,
+                w.path(bundle["kdenlive"]),
+                subtitle_relpath=bundle["srt"],
+                animated_shot_map=animated_map,
+                dt=export_dt,
+            )
+            kd_validation = kdenlive.validate_project(w.path(bundle["kdenlive"]))
+            bundle_manifest = build_output_bundle_manifest(
+                w,
+                p,
+                c,
+                req["chapter_id"],
+                bundle,
+                input_git_commit=input_git_commit,
+                input_git_branch=input_git_branch,
+                kd_export=kd_export,
+                kd_validation=kd_validation,
+                mp4_duration_ms=a.duration_ms,
+                wav_duration_ms=wav_asset.duration_ms if wav_asset else 0,
+            )
+            if not bundle_manifest["valid"]:
+                raise StudioError(
+                    "Bộ 4 sản phẩm đầu ra chưa hợp lệ: "
+                    + "; ".join(kd_validation.get("errors") or ["Kiểm tra lại thời lượng và tệp đầu ra."])
+                )
+            w.checkpoint("release", f"xuat bo 4 san pham {bundle['stem']}")
+
+        result = {"asset_id": a.id, "path": a.path, "duration_ms": a.duration_ms}
+        if bundle_manifest:
+            result["bundle"] = bundle_manifest
+        return result
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

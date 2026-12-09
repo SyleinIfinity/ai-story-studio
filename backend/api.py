@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from filelock import FileLock, Timeout
 from pydantic import Field, ValidationError
 
-from . import compute, captions, flow, agents, lipsync, media, story, tasks, timeline
+from . import compute, captions, flow, agents, git_service, kdenlive, lipsync, media, story, tasks, timeline
 from .models import (
     Category,
     Chapter,
@@ -196,6 +196,8 @@ def snapshot(w):
             a.id for a in c.assets if a.id not in archived and media.stale(a, deps)
         ],
         missing=[a.id for a in c.assets if not w.asset_path(a).is_file()],
+        git=git_service.status(w.root),
+        output_bundle=timeline.output_bundle_status(w),
     )
 
 
@@ -249,6 +251,8 @@ def home():
         agents={k: agents.inspect_agent(k) for k in ("codex", "agy", "mock")},
         ffmpeg=bool(shutil.which("ffmpeg")),
         ffprobe=bool(shutil.which("ffprobe")),
+        git=bool(shutil.which("git")),
+        kdenlive=kdenlive.inspect_environment(),
         media_policy={
             **media.capabilities(),
             "whisper": whisper_ready,
@@ -484,7 +488,7 @@ class ChapterRequest(Model):
 
 @app.post("/api/work/chapter/{action}")
 def chapter(
-    action: Literal["add", "segment", "build", "audio-build", "otio", "quality"],
+    action: Literal["add", "segment", "build", "audio-build", "otio", "kdenlive", "quality"],
     req: ChapterRequest,
 ):
     w = work()
@@ -511,7 +515,20 @@ def chapter(
         }
     if action == "otio":
         return timeline.export_otio(w, w.load()[1], req.chapter_id)
+    if action == "kdenlive":
+        proj, cont, _ = w.load()
+        res = timeline.export_kdenlive(w, proj, cont, req.chapter_id)
+        w.checkpoint("editing", f"xuat du an kdenlive {res['path']}")
+        return res
     w.mutate(update, req.revision)
+    if action == "add":
+        w.checkpoint("story", f"them chuong {req.title}")
+    elif action == "segment":
+        w.checkpoint("story", "chia phan doan ban thao")
+    elif action == "build":
+        w.checkpoint("editing", "cap nhat timeline va storyboard")
+    elif action == "audio-build":
+        w.checkpoint("audio", "cap nhat ranh am thanh va phu de")
     return snapshot(w)
 
 
@@ -625,6 +642,17 @@ def import_file(kind: Literal["media", "manuscript"], req: Import):
                         sh.asset_id = a.id
 
     w.mutate(update, req.revision)
+    cat = (
+        "story"
+        if kind == "manuscript"
+        else (
+            "audio"
+            if req.category
+            in ("narration", "dialogue", "ambience", "sound-effects", "music", "mixes")
+            else "visual"
+        )
+    )
+    w.checkpoint(cat, f"nhap {file.name}")
     return snapshot(w)
 
 
@@ -928,6 +956,8 @@ def accept(tid: Id, req: Accept):
     w.mutate(apply, req.revision)
     row["review"] = "accepted"
     atomic(task_path, encode(row))
+    role_cat = row["params"].get("role", "story")
+    w.checkpoint(role_cat, f"ap dung de xuat {role_cat}")
     return snapshot(w)
 
 
@@ -979,7 +1009,11 @@ def copy_project(action: Literal["duplicate", "export"], req: Copy):
         items = []
         for f in w.root.rglob("*"):
             rel = f.relative_to(w.root)
-            if rel.parts[:2] in ((".studio", "cache"),) or f.suffix == ".lock":
+            if (
+                rel.parts[0] == ".git"
+                or rel.parts[:2] in ((".studio", "cache"), (".studio", "versions"))
+                or f.suffix == ".lock"
+            ):
                 continue
             if f.is_symlink():
                 raise StudioError(
@@ -1005,6 +1039,10 @@ def copy_project(action: Literal["duplicate", "export"], req: Copy):
 
     copy.mutate(rename)
     copy.set_local("agent-sessions", {})
+    p_copy, _, _ = copy.load()
+    git_service.init_repo(
+        copy.root, title=p_copy.title, kind=p_copy.kind, language=p_copy.language
+    )
     return activate(copy)
 
 
@@ -1036,6 +1074,175 @@ def repair(req: Repair):
 @app.get("/api/work/versions")
 def versions():
     return work().versions()
+
+
+def _has_active_jobs(w):
+    with tasks.guard:
+        return any(j.w.root == w.root for j in tasks.active.values())
+
+
+def _git_overview_data(w):
+    return {
+        "status": git_service.status(w.root),
+        "branches": git_service.list_branches(w.root),
+        "tags": git_service.list_tags(w.root),
+        "history": git_service.history(w.root, limit=60),
+        "output_bundle": timeline.output_bundle_status(w),
+        "active_jobs": _has_active_jobs(w),
+    }
+
+
+@app.get("/api/work/git/overview")
+def git_overview():
+    return _git_overview_data(work())
+
+
+@app.post("/api/work/git/init")
+def git_init_workspace():
+    w = work()
+    with tasks.guard, w.mutex, w.lock():
+        if _has_active_jobs(w):
+            raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy trước khi khởi tạo Git.")
+        p, c, _ = w.load()
+        git_service.sync_quota_ledger(w.root, c.production.model_dump())
+        res = git_service.init_repo(
+            w.root,
+            title=p.title,
+            kind=p.kind,
+            language=p.language,
+            initial_commit=True,
+        )
+    return {"init": res, "overview": _git_overview_data(w), "workspace": snapshot(w)}
+
+
+class GitCheckpointReq(Model):
+    message: str = Field(min_length=4, max_length=200)
+
+
+@app.post("/api/work/git/checkpoint")
+def git_checkpoint(req: GitCheckpointReq):
+    w = work()
+    with tasks.guard, w.mutex, w.lock():
+        if _has_active_jobs(w):
+            raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy trước khi tạo checkpoint.")
+        res = git_service.commit(w.root, req.message)
+    return {"result": res, "overview": _git_overview_data(w)}
+
+
+class GitBranchCreateReq(Model):
+    name: str = ""
+    kind: Literal["story", "audio", "video", "fix", "experiment", "migration"] = "video"
+    topic: str = ""
+    checkout: bool = True
+    auto_checkpoint_dirty: bool = True
+
+
+@app.post("/api/work/git/branch/create")
+def git_branch_create(req: GitBranchCreateReq):
+    w = work()
+    branch_name = req.name.strip() or git_service.suggest_branch_name(req.kind, req.topic)
+    with tasks.guard, w.mutex, w.lock():
+        res = git_service.create_branch(
+            w.root,
+            branch_name,
+            checkout=req.checkout,
+            active_jobs=_has_active_jobs(w),
+            auto_checkpoint_dirty=req.auto_checkpoint_dirty,
+        )
+    return {"result": res, "overview": _git_overview_data(w), "workspace": snapshot(w)}
+
+
+class GitBranchSwitchReq(Model):
+    name: str = Field(min_length=1, max_length=120)
+    auto_checkpoint_dirty: bool = False
+
+
+@app.post("/api/work/git/branch/switch")
+def git_branch_switch(req: GitBranchSwitchReq):
+    w = work()
+    with tasks.guard, w.mutex, w.lock():
+        res = git_service.switch_branch(
+            w.root,
+            req.name,
+            active_jobs=_has_active_jobs(w),
+            auto_checkpoint_dirty=req.auto_checkpoint_dirty,
+        )
+    return {"result": res, "overview": _git_overview_data(w), "workspace": snapshot(w)}
+
+
+class GitBranchMergeReq(Model):
+    source: str = Field(min_length=1, max_length=120)
+
+
+@app.post("/api/work/git/branch/merge")
+def git_branch_merge(req: GitBranchMergeReq):
+    w = work()
+    with tasks.guard, w.mutex, w.lock():
+        res = git_service.merge_branch(
+            w.root,
+            req.source,
+            active_jobs=_has_active_jobs(w),
+        )
+    return {"result": res, "overview": _git_overview_data(w), "workspace": snapshot(w)}
+
+
+class GitTagReq(Model):
+    name: str = Field(min_length=1, max_length=80)
+    message: str = Field("", max_length=200)
+    ref: str = "HEAD"
+
+
+@app.post("/api/work/git/tag")
+def git_tag_create(req: GitTagReq):
+    w = work()
+    with tasks.guard, w.mutex, w.lock():
+        res = git_service.create_tag(w.root, req.name, message=req.message, ref=req.ref)
+    return {"result": res, "overview": _git_overview_data(w)}
+
+
+@app.get("/api/work/git/diff")
+def git_diff(rev_a: str, rev_b: str = ""):
+    w = work()
+    return git_service.commit_diff(w.root, rev_a, rev_b or None)
+
+
+class GitRestoreReq(Model):
+    ref: str = Field(min_length=1, max_length=120)
+    auto_checkpoint_dirty: bool = True
+
+
+@app.post("/api/work/git/restore")
+def git_restore_rev(req: GitRestoreReq):
+    w = work()
+    with tasks.guard, w.mutex, w.lock():
+        res = git_service.restore_revision(
+            w.root,
+            req.ref,
+            active_jobs=_has_active_jobs(w),
+            auto_checkpoint_dirty=req.auto_checkpoint_dirty,
+        )
+    return {"result": res, "overview": _git_overview_data(w), "workspace": snapshot(w)}
+
+
+class GitRevertReq(Model):
+    ref: str = Field(min_length=1, max_length=120)
+
+
+@app.post("/api/work/git/revert")
+def git_revert_rev(req: GitRevertReq):
+    w = work()
+    with tasks.guard, w.mutex, w.lock():
+        res = git_service.revert_commit(
+            w.root,
+            req.ref,
+            active_jobs=_has_active_jobs(w),
+        )
+    return {"result": res, "overview": _git_overview_data(w), "workspace": snapshot(w)}
+
+
+@app.get("/api/work/output-bundle")
+def output_bundle():
+    return timeline.output_bundle_status(work())
 
 
 class Restore(Model):

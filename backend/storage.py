@@ -179,24 +179,39 @@ class Workspace:
                 "Chọn thư mục dự án riêng, bên ngoài mã nguồn và cấu hình ứng dụng."
             )
         self.mutex = RLock()
+        self._filelock = None
 
     def path(self, rel):
         return safe(self.root, rel)
 
     def lock(self):
-        return FileLock(self.path(".studio/workspace.lock"), timeout=8)
+        if self._filelock is None:
+            self._filelock = FileLock(self.path(".studio/workspace.lock"), timeout=8)
+        return self._filelock
 
     def create(self, title, kind="OneShot", language="Tiếng Việt", metadata=None):
         if not self.root.is_dir() or any(self.root.iterdir()):
             raise StudioError("Chọn một thư mục trống để tạo dự án.")
+        from . import git_service
+
         ref = ChapterRef(title=title if kind == "OneShot" else "Chương 1")
         p = Project(title=title, kind=kind, language=language, chapters=[ref])
         c = Content(metadata=metadata or Metadata(), chapters={ref.id: Chapter()})
-        self.path(".studio").mkdir()
+        git_service.ensure_canonical_layout(
+            self.root, title=title, kind=kind, language=language
+        )
         with self.lock():
             self.commit(docs(p, c), snapshot=False)
             for name, val in [("agent-sessions", {}), ("status", {})]:
                 atomic(self.path(f".studio/{name}.json"), encode(val))
+            git_service.sync_quota_ledger(self.root, c.production.model_dump())
+            git_service.init_repo(
+                self.root,
+                title=title,
+                kind=kind,
+                language=language,
+                initial_commit=True,
+            )
         return self
 
     def recover(self):
@@ -246,6 +261,18 @@ class Workspace:
                 safe(backup, "version-info.json"),
                 encode(dict(time=now(), files=list(changed))),
             )
+            # Only prune legacy .studio/versions on Git-managed workspaces (never destroy legacy non-Git history!).
+            vdir = self.path(".studio/versions")
+            if vdir.is_dir() and (self.root / ".git").is_dir():
+                vrows = []
+                for vf in vdir.glob("*/version-info.json"):
+                    try:
+                        vrows.append((read_json(vf).get("time", ""), vf.parent))
+                    except Exception:
+                        pass
+                vrows.sort(key=lambda item: item[0], reverse=True)
+                for _, old_dir in vrows[5:]:
+                    shutil.rmtree(old_dir, ignore_errors=True)
         atomic(safe(stage, "project.json"), files["project.json"])
         for k, v in changed.items():
             atomic(safe(stage, k), v)
@@ -253,9 +280,17 @@ class Workspace:
             self.path(".studio/pending.json"), encode(dict(id=rev, files=list(changed)))
         )
         self.recover()
+        if "editing/production-requests.json" in changed:
+            from . import git_service
+
+            git_service.sync_quota_ledger(self.root)
 
     def load_unlocked(self):
         self.recover()
+        if self.path(".studio/quota-ledger.json").is_file():
+            from . import git_service
+
+            git_service.sync_quota_ledger(self.root, ensure_production_file=True)
         return self.read_documents(self.root)
 
     def read_documents(self, folder):
@@ -316,11 +351,20 @@ class Workspace:
     def asset_path(self, a):
         path = self.path(a.path)
         if (
-            Path(a.path).parts[0] not in ("visual", "audio", "output")
+            Path(a.path).parts[0] not in ("visual", "audio", "output", "editing")
             or path.suffix.lower() not in MEDIA_EXT
         ):
             raise StudioError("Tài nguyên phải là tệp đa phương tiện trong dự án.")
         return path
+
+    def checkpoint(self, category, summary, paths=None):
+        """Create an automatic local Git checkpoint if the workspace is Git-initialized."""
+        from . import git_service
+
+        with self.mutex, self.lock():
+            return git_service.auto_checkpoint(
+                self.root, category, summary, paths=paths
+            )
 
     def versions(self):
         directory = self.path(".studio/versions")
@@ -333,9 +377,16 @@ class Workspace:
         return sorted(versions, key=lambda row: row["time"], reverse=True)
 
     def restore(self, vid):
+        from . import git_service
+
+        # Seed monotonic quota ledger from live state BEFORE restoring an older snapshot!
+        ledger_before = git_service.sync_quota_ledger(self.root)
         folder = self.path(".studio/versions/" + TypeAdapter(Id).validate_python(vid))
         p, c, _ = self.read_documents(folder)
         self.commit(docs(p, c))
+        git_service.sync_quota_ledger(
+            self.root, ledger_before, ensure_production_file=True
+        )
 
     def local(self, name, default):
         path = self.path(".studio/" + name + ".json")

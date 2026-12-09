@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import { useDesk } from './context'
 import { FlowPanel } from './FlowPanel'
+import { OutputBundleCard } from './HistoryPanel'
 import { Field, Modal, JsonEdit } from './ui'
 import { LineList } from './Story'
 import {
@@ -1081,17 +1082,44 @@ export function Production() {
               <small className="muted">
                 Chế độ sản xuất luôn cấm hạ cấp tự động về miệng hình học cơ bản.
               </small>
-              <button
-                onClick={() =>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+                <button
+                  onClick={() =>
+                    d.run(async () => {
+                      const r = await d.command('kdenlive')
+                      d.notice(
+                        'Đã xuất dự án Kdenlive: ' +
+                          r.path +
+                          (r.validation?.valid ? ' (Hợp lệ)' : ' (Cần kiểm tra)'),
+                      )
+                    })
+                  }
+                >
+                  <Download />
+                  Xuất dự án Kdenlive (.kdenlive)
+                </button>
+                <button
+                  onClick={() =>
+                    d.run(async () => {
+                      const r = await d.command('otio')
+                      d.notice(r.path + ' · ' + r.warnings.join(' '))
+                    })
+                  }
+                >
+                  <Download />
+                  Xuất OpenTimelineIO
+                </button>
+              </div>
+              <OutputBundleCard
+                bundle={d.w.output_bundle}
+                onRefresh={() =>
                   d.run(async () => {
-                    const r = await d.command('otio')
-                    d.notice(r.path + ' · ' + r.warnings.join(' '))
+                    const next = await api('work/read')
+                    d.setW(next)
+                    d.notice('Đã cập nhật trạng thái bộ 4 sản phẩm đầu ra.')
                   })
                 }
-              >
-                <Download />
-                Xuất OpenTimelineIO
-              </button>
+              />
             </>
           ))}
         {tab === 'timeline' && <Timeline audio={audio} />}

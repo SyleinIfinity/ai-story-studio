@@ -263,6 +263,94 @@ export interface Session {
   last_activity: string
   usage: object
 }
+export interface GitStatus {
+  initialized: boolean
+  branch: string
+  commit: string
+  short_commit: string
+  head_message: string
+  head_time: string
+  clean: boolean
+  staged: { status: string; path: string }[]
+  unstaged: { status: string; path: string }[]
+  untracked: string[]
+  conflicted: string[]
+  pending_count: number
+  remotes: string[]
+  lfs_detected?: boolean
+  repo_size_bytes: number
+}
+export interface GitCommit {
+  commit: string
+  short_commit: string
+  parents: string[]
+  author: string
+  time: string
+  subject: string
+  body: string
+  tags: string[]
+  files_count: number
+  files: { status: string; path: string }[]
+}
+export interface GitBranch {
+  name: string
+  commit: string
+  time: string
+  subject: string
+  current: boolean
+}
+export interface GitTag {
+  name: string
+  commit: string
+  time: string
+  message: string
+}
+export interface GitDiff {
+  from_rev: string
+  to_rev: string
+  files_count: number
+  files: { status: string; path: string }[]
+  stat: string
+  patch_preview: string
+}
+export interface DeliverableInfo {
+  path: string
+  exists: boolean
+  size_bytes: number
+  sha256: string
+  duration_ms?: number
+  modified_after_export?: boolean
+}
+export interface OutputBundleStatus {
+  exists: boolean
+  valid: boolean
+  stem: string
+  timestamp_label: string
+  timestamp_iso?: string
+  input_git_commit?: string
+  input_git_branch?: string
+  duration_diff_ms?: number
+  duration_consistent?: boolean
+  deliverables: Record<'wav' | 'srt' | 'mp4' | 'kdenlive', DeliverableInfo>
+  kdenlive_validation?: {
+    valid: boolean
+    verification_mode: string
+    gui_verified: boolean
+    track_count?: number
+    editable_clip_count?: number
+    missing_media?: string[]
+    errors?: string[]
+  }
+  errors?: string[]
+}
+export interface GitOverview {
+  status: GitStatus
+  branches: { current: string; branches: GitBranch[] }
+  tags: GitTag[]
+  history: GitCommit[]
+  output_bundle: OutputBundleStatus
+  active_jobs: boolean
+}
 export interface Workspace {
   project: Project
   content: Content
@@ -272,6 +360,8 @@ export interface Workspace {
   sessions: Record<string, Session>
   outdated: string[]
   missing: string[]
+  git?: GitStatus
+  output_bundle?: OutputBundleStatus
 }
 export interface Settings {
   vieneu_device: string
@@ -326,6 +416,13 @@ export interface Home {
   open: Workspace | null
   ffmpeg: boolean
   ffprobe: boolean
+  git?: boolean
+  kdenlive?: {
+    kdenlive_installed: boolean
+    kdenlive_version: string
+    melt_installed: boolean
+    melt_version: string
+  }
 }
 export interface Task {
   review?: 'accepted' | 'rejected'
@@ -389,6 +486,7 @@ export const categories: Record<string, string> = {
   overlays: 'Lớp phủ',
   effects: 'Hiệu ứng',
   thumbnails: 'Ảnh bìa',
+  compositions: 'Cảnh hoạt ảnh',
   mixes: 'Bản phối',
   exports: 'Bản kết xuất',
 }
