@@ -103,8 +103,35 @@ def test_lipsync_rhubarb_analysis_and_caching(tmp_path: Path):
     assert r3["wav_sha256"] != r1["wav_sha256"]
 
 
+def _make_sprite_pack(tmp_path: Path, char_id: str = "mother") -> Path:
+    sdir = tmp_path / "sprites"
+    sdir.mkdir(exist_ok=True)
+    sprites = {}
+    for key, col in [("closed", (190, 140, 120)), ("narrow", (120, 60, 58)), ("open", (70, 26, 26)), ("round", (95, 42, 42))]:
+        im = Image.new("RGB", (64, 48), (214, 184, 150))
+        d = ImageDraw.Draw(im)
+        if key == "closed":
+            d.line([(16, 24), (48, 24)], fill=(34, 24, 22), width=3)
+        elif key == "narrow":
+            d.rectangle([18, 20, 46, 28], fill=col, outline=(34, 24, 22), width=2)
+        elif key == "open":
+            d.ellipse([16, 14, 48, 36], fill=col, outline=(34, 24, 22), width=2)
+        else:
+            d.ellipse([22, 16, 42, 34], fill=col, outline=(34, 24, 22), width=2)
+        fn = f"{char_id}_{key}.png"
+        im.save(sdir / fn)
+        sprites[key] = fn
+    import json
+    (sdir / "manifest.json").write_text(
+        json.dumps({"version": "test-sprites-1", "characters": {char_id: {"facing": "front", "sprites": sprites}}}),
+        encoding="utf-8",
+    )
+    return sdir
+
+
 def test_animator_renders_mouth_and_blocks_narration(tmp_path: Path):
     img = _make_character_frame(tmp_path / "frame.png")
+    sdir = _make_sprite_pack(tmp_path, "mother")
     cues = [
         {"start": 0.0, "end": 0.15, "value": "X"},
         {"start": 0.15, "end": 0.45, "value": "D"},
@@ -114,6 +141,7 @@ def test_animator_renders_mouth_and_blocks_narration(tmp_path: Path):
     anchor = {"x": 0.32, "y": 0.51, "width": 0.06, "height": 0.04}
     eye_anchor = {"left_x": 0.29, "left_y": 0.40, "right_x": 0.35, "right_y": 0.40, "width": 0.025, "height": 0.015}
 
+    # Canonical V2.1 mode with character sprite pack succeeds
     out_ok = tmp_path / "speaker.mp4"
     res = animator.render_animated_shot(
         img,
@@ -130,15 +158,43 @@ def test_animator_renders_mouth_and_blocks_narration(tmp_path: Path):
         target_character="mother",
         mouth_anchor=anchor,
         eye_anchor=eye_anchor,
+        animation_method="sprite_expression",
+        sprite_dir=sdir,
+        forbid_procedural_fallback=True,
         focus_start=(1.0, 0.35, 0.45),
         focus_end=(1.10, 0.35, 0.45),
         focus_lighting_strength=0.22,
     )
     assert res["mouth_animated"] is True
+    assert res["animation_method"] == "sprite_expression"
+    assert res["camera_shift_breathing"] is False
     assert "D" in res["visemes_used"] and "F" in res["visemes_used"]
     assert out_ok.is_file() and out_ok.stat().st_size > 1000
 
-    # Narration MUST block mouth animation even if cues + anchor are provided
+    # Missing sprite pack with forbid_procedural_fallback=True MUST NOT silently fall back to geometric ovals
+    out_block = tmp_path / "blocked_fallback.mp4"
+    res_b = animator.render_animated_shot(
+        img,
+        out_block,
+        duration_s=0.4,
+        width=640,
+        height=360,
+        fps=15,
+        mouth_cues=cues,
+        dialogue_source="on_screen_dialogue",
+        actual_speaker="mother",
+        apparent_speaker="mother",
+        visible_characters=["mother"],
+        target_character="mother",
+        mouth_anchor=anchor,
+        animation_method="sprite_expression",
+        sprite_dir=None,
+        forbid_procedural_fallback=True,
+    )
+    assert res_b["mouth_animated"] is False
+    assert "blocked_missing_sprite_pack" in res_b["guard_reason"]
+
+    # Narration MUST block mouth animation even if cues + anchor + sprite_dir are provided
     out_narr = tmp_path / "narr.mp4"
     res_n = animator.render_animated_shot(
         img,
@@ -154,6 +210,7 @@ def test_animator_renders_mouth_and_blocks_narration(tmp_path: Path):
         visible_characters=["mother"],
         target_character="mother",
         mouth_anchor=anchor,
+        sprite_dir=sdir,
     )
     assert res_n["mouth_animated"] is False
     assert res_n["visemes_used"] == ["X"]

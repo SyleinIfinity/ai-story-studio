@@ -1,5 +1,8 @@
+import hashlib
+import os
 import shutil
-from . import captions
+from pathlib import Path
+from . import animator, captions, lipsync
 
 from .media import (
     FORMATS,
@@ -51,6 +54,13 @@ def shot_boundaries(shots, segment, speech, start, end):
                     shot.timing = "estimated"
         else:
             continue
+        if i > 0 and shots[i - 1].reaction_hold_ms:
+            prev_beat = next((b for b in segment.beats if b.id == shots[i - 1].beat_id), None)
+            prev_lid = shots[i - 1].line_id or (prev_beat.line_ids[0] if prev_beat else "")
+            if prev_lid in speech:
+                prev_cl = speech[prev_lid][0]
+                hold_end = prev_cl.start_ms + prev_cl.duration_ms + int(shots[i - 1].reaction_hold_ms)
+                at = max(at, min(end - (len(shots) - i), hold_end))
         if i == 0 and at != start:
             raise StudioError("Cảnh mở đầu cần bắt đầu ở đầu phân đoạn.")
         boundaries[i] = at
@@ -211,6 +221,8 @@ def build(p, c, cid, audio_only=False):
                     effect="none" if c.metadata.level == "illustrated" else "zoom-in",
                 )
             ]
+        if shotlist and shotlist[-1].reaction_hold_ms:
+            pos += int(shotlist[-1].reaction_hold_ms)
         cuts = shot_boundaries(shotlist, s, speech, start, pos)
         last = start
         for idx, shot in enumerate(shotlist):
@@ -242,8 +254,32 @@ def build(p, c, cid, audio_only=False):
                     "Cảnh chuyển động AI cần tệp video. Hãy nhập clip hoặc chọn ảnh minh họa."
                 )
             cl.effect = shot.effect if shot.method == "motion" else "none"
+            cl.active_speaker = shot.active_speaker or cl.active_speaker
+            cl.focus_subject = shot.focus_subject or cl.focus_subject
             clips.append(cl)
             last += duration
+    # Honor J-cut / L-cut shifts cleanly across contiguous V1 boundaries (zero gaps/overlaps)
+    v1_clips = sorted((x for x in clips if x.track == "V1"), key=lambda x: x.start_ms)
+    for prev_v, next_v in zip(v1_clips, v1_clips[1:]):
+        if prev_v.manual_timing or next_v.manual_timing:
+            continue
+        if prev_v.start_ms + prev_v.duration_ms != next_v.start_ms:
+            continue
+        # J-cut on incoming clip: shift visual cut later so incoming audio enters before picture cut
+        # L-cut on outgoing clip: shift visual cut earlier so outgoing audio lingers over incoming picture
+        delta = int(getattr(next_v, "j_cut_ms", 0) or 0) - int(getattr(prev_v, "l_cut_ms", 0) or 0)
+        if delta > 0:
+            shift = min(delta, max(0, next_v.duration_ms - 250))
+            if shift > 0:
+                prev_v.duration_ms += shift
+                next_v.start_ms += shift
+                next_v.duration_ms -= shift
+        elif delta < 0:
+            shift = min(-delta, max(0, prev_v.duration_ms - 250))
+            if shift > 0:
+                prev_v.duration_ms -= shift
+                next_v.start_ms -= shift
+                next_v.duration_ms += shift
     clips.extend(
         x
         for x in old.clips
@@ -479,9 +515,30 @@ def collect(c, req):
         if not clips:
             raise StudioError("Phạm vi đã chọn chưa có clip đang bật.")
         begin = min(x.start_ms for x in clips) if req.get("segment_id") else 0
-        end = max(x.start_ms + x.duration_ms for x in clips)
-        if not req.get("segment_id") and not req.get("shot_id") and getattr(tl, "ending_hold_ms", 0):
-            end += int(tl.ending_hold_ms)
+        raw_end = max(x.start_ms + x.duration_ms for x in clips)
+        end = raw_end
+        hold_ms = int(getattr(tl, "ending_hold_ms", 0) or 0)
+        if not req.get("segment_id") and not req.get("shot_id") and hold_ms > 0:
+            end += hold_ms
+            # Extend final V1 clip all the way to `end` (covering any existing audio-bed gap + ending_hold_ms!)
+            v1_enabled = [x for x in clips if x.track == "V1"]
+            if v1_enabled:
+                last_v1 = max(v1_enabled, key=lambda x: x.start_ms + x.duration_ms)
+                last_v1.duration_ms = max(last_v1.duration_ms, end - last_v1.start_ms)
+                if last_v1.keyframes:
+                    last_kf = sorted(last_v1.keyframes, key=lambda k: k.time_ms)[-1]
+                    if last_kf.time_ms < last_v1.duration_ms:
+                        last_v1.keyframes.append(
+                            CameraKeyframe(
+                                time_ms=last_v1.duration_ms,
+                                zoom=last_kf.zoom,
+                                x=last_kf.x,
+                                y=last_kf.y,
+                            )
+                        )
+            for amb in clips:
+                if amb.track == "A3" and amb.loop and amb.start_ms + amb.duration_ms >= raw_end - 50:
+                    amb.duration_ms = end - amb.start_ms
         if req.get("shot_id"):
             shot = next((x for x in clips if x.shot_id == req["shot_id"]), None)
             if not shot:
@@ -593,8 +650,288 @@ def styled_subtitles(clips, width, height):
     return "\n".join(lines) + "\n"
 
 
+def _camera_focus_for_clip(cl, shot):
+    """Translate Clip keyframes or effect + Shot speaker_focus into (focus_start, focus_end)."""
+    fx = float(shot.speaker_focus_x) if (shot and shot.speaker_focus_x is not None) else 0.5
+    fy = float(shot.speaker_focus_y) if (shot and shot.speaker_focus_y is not None) else 0.5
+    if cl.keyframes:
+        keys = sorted(cl.keyframes, key=lambda k: k.time_ms)
+        return (
+            (float(keys[0].zoom), float(keys[0].x), float(keys[0].y)),
+            (float(keys[-1].zoom), float(keys[-1].x), float(keys[-1].y)),
+        )
+    eff = cl.effect
+    if eff == "zoom-in":
+        return ((1.0, fx, fy), (1.10, fx, fy))
+    if eff == "zoom-out":
+        return ((1.10, fx, fy), (1.0, fx, fy))
+    if eff == "pan-left":
+        return ((1.12, min(0.85, fx + 0.08), fy), (1.12, max(0.15, fx - 0.08), fy))
+    if eff == "pan-right":
+        return ((1.12, max(0.15, fx - 0.08), fy), (1.12, min(0.85, fx + 0.08), fy))
+    if eff == "pan-up":
+        return ((1.12, fx, min(0.85, fy + 0.06)), (1.12, fx, max(0.15, fy - 0.06)))
+    if eff == "pan-down":
+        return ((1.12, fx, max(0.15, fy - 0.06)), (1.12, fx, min(0.85, fy + 0.06)))
+    return ((1.0, fx, fy), (1.0, fx, fy))
+
+
+def _resolve_animated_shot_video(
+    w,
+    c,
+    cl,
+    shot,
+    collected_clips,
+    assets,
+    lines_by_id,
+    width,
+    height,
+    fps,
+    crf,
+):
+    """Render or reuse a content-addressed animated MP4 for a V1 image shot directly in compile_render().
+
+    Handles trimmed speech (`source_in_ms`), playback speed (`speed`), multi-shot lines,
+    partial shot rendering, shot anticipation, legacy dialogue_source resolution, and
+    strict AnimationProfile enforcement.
+    """
+    if not shot:
+        return None
+    wants_anim = bool(
+        shot.mouth_animation_enabled
+        or shot.eye_anchor
+        or shot.listener_eye_anchor
+        or getattr(shot, "resting_mouth_state", "closed") == "source_open_needs_plate"
+    )
+    if not wants_anim:
+        return None
+    src_asset = assets.get(cl.asset_id)
+    if not src_asset or src_asset.kind != "image":
+        return None
+    src_path = w.asset_path(src_asset)
+    if not src_path.is_file():
+        return None
+
+    profile = c.metadata.animation_profile
+    # Production render path STRICTLY enforces non-procedural animation & forbids silent fallback!
+    eff_method = (
+        profile.method
+        if profile.method in ("sprite_expression", "character_sprite")
+        else "sprite_expression"
+    )
+    sprite_dir_raw = (profile.mouth_sprite_dir or "").strip()
+    sprite_dir = None
+    if sprite_dir_raw:
+        sp = Path(sprite_dir_raw)
+        sprite_dir = sp if sp.is_absolute() else (w.root / sp)
+
+    target_char = (
+        getattr(shot, "character_id", "")
+        or shot.active_speaker
+        or cl.active_speaker
+        or ""
+    ).strip()
+
+    # Collect every overlapping speech clip in timeline space with exact trim/speed time mapping
+    v_start = cl.start_ms
+    v_end = cl.start_ms + cl.duration_ms
+    speech_clips = sorted(
+        (
+            sc
+            for sc in collected_clips
+            if sc.track in ("A1", "A2")
+            and sc.start_ms < v_end
+            and (sc.start_ms + sc.duration_ms) > v_start
+        ),
+        key=lambda sc: sc.start_ms,
+    )
+
+    dialogue_segments = []
+    seg_hash_inputs = []
+    lipsync_cache_dir = w.path(".studio/cache/lipsync")
+    allowed_any = False
+    eff_source_summary = "narration"
+    eff_actual = ""
+    eff_apparent = ""
+
+    if shot.mouth_animation_enabled and shot.mouth_anchor and target_char:
+        for sp_cl in speech_clips:
+            sp_asset = assets.get(sp_cl.asset_id)
+            if not sp_asset or sp_asset.kind != "audio":
+                continue
+            line = lines_by_id.get(sp_cl.line_id)
+            if line:
+                d_src, _ = lipsync.resolve_dialogue_source(
+                    kind=line.kind,
+                    dialogue_source=getattr(line, "dialogue_source", ""),
+                    speaker=line.speaker,
+                    actual_speaker=getattr(line, "actual_speaker", ""),
+                    visible_characters=shot.visible_characters,
+                    active_speaker=target_char,
+                    mouth_animation_enabled=shot.mouth_animation_enabled,
+                )
+                actual_spk = getattr(line, "actual_speaker", "") or line.speaker
+                apparent_spk = getattr(line, "apparent_speaker", "") or shot.apparent_speaker or actual_spk
+            else:
+                # Never fabricate a speaker for an orphan A2 clip lacking a matching Line!
+                if sp_cl.track == "A2" and sp_cl.active_speaker:
+                    d_src = "on_screen_dialogue"
+                    actual_spk = sp_cl.active_speaker
+                    apparent_spk = shot.apparent_speaker or actual_spk
+                else:
+                    continue
+
+            ok, _ = lipsync.should_animate_mouth(
+                dialogue_source=d_src,
+                actual_speaker=actual_spk,
+                apparent_speaker=apparent_spk,
+                visible_characters=shot.visible_characters,
+                target_character=target_char,
+            )
+            if not ok:
+                continue
+
+            # Load mouth cues from asset metadata (if precomputed) or local Rhubarb cache
+            cues = None
+            pre = (sp_asset.parameters or {}).get("mouth_cues")
+            if isinstance(pre, list) and pre:
+                cues = lipsync.validate_mouth_cues({"mouthCues": pre})["mouthCues"]
+            else:
+                wav_path = w.asset_path(sp_asset)
+                if wav_path.is_file() and lipsync.find_rhubarb():
+                    cues = lipsync.analyze_wav(
+                        wav_path,
+                        cache_dir=lipsync_cache_dir,
+                        character_id=target_char,
+                    )["mouthCues"]
+            if not cues:
+                continue
+
+            ov_start = max(v_start, sp_cl.start_ms)
+            ov_end = min(v_end, sp_cl.start_ms + sp_cl.duration_ms)
+            if ov_end <= ov_start:
+                continue
+            shot_start_s = (ov_start - v_start) / 1000.0
+            shot_end_s = (ov_end - v_start) / 1000.0
+            wav_in_s = (sp_cl.source_in_ms + (ov_start - sp_cl.start_ms) * sp_cl.speed) / 1000.0
+            dialogue_segments.append(
+                {
+                    "shot_start_s": round(shot_start_s, 4),
+                    "shot_end_s": round(shot_end_s, 4),
+                    "source_in_s": round(max(0.0, wav_in_s), 4),
+                    "speed": float(sp_cl.speed),
+                    "cues": cues,
+                }
+            )
+            seg_hash_inputs.append(
+                {
+                    "asset_sha": sp_asset.sha256,
+                    "shot_start_s": round(shot_start_s, 4),
+                    "shot_end_s": round(shot_end_s, 4),
+                    "source_in_s": round(max(0.0, wav_in_s), 4),
+                    "speed": float(sp_cl.speed),
+                    "cues_hash": fingerprint(cues),
+                }
+            )
+            allowed_any = True
+            eff_source_summary = d_src
+            eff_actual = actual_spk
+            eff_apparent = apparent_spk
+
+    # Keep animated MP4 at clean full-frame (1.0, 0.5, 0.5) so FFmpeg applies full 3+ keyframes & editorial effects AFTER facial compositing (0 px mouth drift + zero lost effects!)
+    focus_start, focus_end = ((1.0, 0.5, 0.5), (1.0, 0.5, 0.5))
+    pack = animator.load_character_sprite_pack(sprite_dir, target_char) if sprite_dir and target_char else None
+    cache_payload = {
+        "engine": animator.ANIMATION_ENGINE_VERSION,
+        "rhubarb": lipsync.CONFIG_VERSION,
+        "src_sha": src_asset.sha256,
+        "duration_ms": cl.duration_ms,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "crf": crf,
+        "profile": {**profile.model_dump(), "method": eff_method, "forbid_procedural_fallback": True},
+        "sprite_hashes": pack["hashes"] if pack else {},
+        "sprite_cfg": (
+            {
+                "version": pack["version"],
+                "facing": pack["facing"],
+                "has_moustache": pack["has_moustache"],
+                "scale_boost": pack["scale_boost"],
+                "y_bias": pack["y_bias"],
+            }
+            if pack
+            else {}
+        ),
+        "target_char": target_char,
+        "visible": list(shot.visible_characters),
+        "mouth_anchor": shot.mouth_anchor,
+        "eye_anchor": shot.eye_anchor,
+        "listener_eye_anchor": getattr(shot, "listener_eye_anchor", None),
+        "resting_mouth_state": getattr(shot, "resting_mouth_state", "closed"),
+        "shot_facing": getattr(shot, "shot_facing", ""),
+        "emotion_valence": float(getattr(shot, "emotion_valence", 0.0)),
+        "focus_lighting_strength": float(getattr(shot, "focus_lighting_strength", 0.0)),
+        "segments": seg_hash_inputs,
+    }
+    cache_key = hashlib.sha256(fingerprint(cache_payload).encode()).hexdigest()[:24]
+    cache_mp4 = w.path(f".studio/cache/animated_shots/{cache_key}.mp4")
+    if cache_mp4.is_file() and cache_mp4.stat().st_size > 1024:
+        return cache_mp4
+
+    tmp_mp4 = cache_mp4.with_name(f".{cache_key}.{os.getpid()}.tmp.mp4")
+    try:
+        animator.render_animated_shot(
+            src_path,
+            tmp_mp4,
+            cl.duration_ms / 1000.0,
+            width=width,
+            height=height,
+            fps=fps,
+            dialogue_segments=dialogue_segments if allowed_any else None,
+            dialogue_source=eff_source_summary if allowed_any else "narration",
+            actual_speaker=eff_actual,
+            apparent_speaker=eff_apparent,
+            visible_characters=list(shot.visible_characters),
+            target_character=target_char,
+            mouth_anchor=shot.mouth_anchor,
+            eye_anchor=shot.eye_anchor,
+            listener_eye_anchor=getattr(shot, "listener_eye_anchor", None),
+            animation_method=eff_method,
+            sprite_dir=sprite_dir,
+            forbid_procedural_fallback=True,
+            resting_mouth_state=getattr(shot, "resting_mouth_state", "closed"),
+            shot_facing=getattr(shot, "shot_facing", "") or str((shot.mouth_anchor or {}).get("facing") or ""),
+            enable_blink=profile.enable_blink,
+            enable_breathing=profile.enable_camera_shift_breathing,
+            enable_micro_expression=profile.enable_micro_expression,
+            emotion_valence=float(getattr(shot, "emotion_valence", 0.0)),
+            focus_start=focus_start,
+            focus_end=focus_end,
+            focus_lighting_strength=float(getattr(shot, "focus_lighting_strength", 0.0)),
+            crf=crf,
+        )
+        os.replace(tmp_mp4, cache_mp4)
+    except Exception:
+        tmp_mp4.unlink(missing_ok=True)
+        raise
+    return cache_mp4
+
+
 def compile_render(w, c, req, tmp):
     clips, total, norm, duck = collect(c, req)
+    shots_by_key = {}
+    lines_by_key = {}
+    clip_chapter: dict[str, str] = {}
+    for cid in req.get("chapter_ids") or [req["chapter_id"]]:
+        ch = c.chapters[cid]
+        for sh in ch.storyboard:
+            shots_by_key[(cid, sh.id)] = sh
+        for seg in ch.segments:
+            for ln in seg.lines:
+                lines_by_key[(cid, ln.id)] = ln
+        for cl0 in ch.timeline.clips:
+            clip_chapter[cl0.id] = cid
     if not req.get("mix"):
         for cid in req.get("chapter_ids") or [req["chapter_id"]]:
             ch = c.chapters[cid]
@@ -653,8 +990,51 @@ def compile_render(w, c, req, tmp):
         d = cl.duration_ms / 1000
         start = cl.start_ms / 1000
         path = w.asset_path(a)
-        if a.kind == "image":
-            args += ["-loop", "1", "-framerate", str(fps)]
+        animated_mp4 = None
+        cl_cid = clip_chapter.get(cl.id, req.get("chapter_id") or (req.get("chapter_ids") or [""])[0])
+        if not is_audio and cl.track == "V1" and a.kind == "image" and (cl_cid, cl.shot_id) in shots_by_key:
+            ch_lines = {lid: ln for (k_cid, lid), ln in lines_by_key.items() if k_cid == cl_cid}
+            animated_mp4 = _resolve_animated_shot_video(
+                w,
+                c,
+                cl,
+                shots_by_key[(cl_cid, cl.shot_id)],
+                clips,
+                assets,
+                ch_lines,
+                width,
+                height,
+                fps,
+                setting.crf,
+            )
+        if animated_mp4 is not None:
+            args += [
+                "-f",
+                "mp4",
+                "-threads",
+                "1",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-t",
+                str(d),
+                "-i",
+                str(animated_mp4),
+            ]
+        elif a.kind == "image":
+            args += [
+                "-loop",
+                "1",
+                "-framerate",
+                str(fps),
+                "-threads",
+                "1",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-t",
+                str(d * cl.speed),
+                "-i",
+                str(path),
+            ]
         else:
             if cl.loop:
                 args += ["-stream_loop", "-1"]
@@ -663,17 +1043,15 @@ def compile_render(w, c, req, tmp):
                 str(cl.source_in_ms / 1000),
                 "-f",
                 FORMATS[path.suffix.lower()],
+                "-threads",
+                "1",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-t",
+                str(d * cl.speed),
+                "-i",
+                str(path),
             ]
-        args += [
-            "-threads",
-            "1",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-t",
-            str(d * cl.speed),
-            "-i",
-            str(path),
-        ]
         if is_audio:
             filters = f"[{idx}:a]asetpts=PTS-STARTPTS,atempo={cl.speed},aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},volume={cl.volume}"
             persp = getattr(cl, "perspective", "")
@@ -684,6 +1062,11 @@ def compile_render(w, c, req, tmp):
             elif persp in ("room_close", "room_door_left", "room_bed_right"):
                 filters += ",highpass=f=80"
             pan_val = float(getattr(cl, "pan", 0.0) or 0.0)
+            if abs(pan_val) < 0.02:
+                if persp == "room_door_left":
+                    pan_val = -0.38
+                elif persp == "room_bed_right":
+                    pan_val = 0.38
             if abs(pan_val) >= 0.02:
                 # Mono-compatible equal-power stereo panning (-1.0 left .. +1.0 right)
                 import math
@@ -719,12 +1102,19 @@ def compile_render(w, c, req, tmp):
                 else ""
             )
             hold = f",tpad=stop_mode=clone:stop_duration={tail}" if tail else ""
+            eff_filter = effects(cl, ww, hh, fps)
+            spd_expr = "1" if animated_mp4 is not None else str(cl.speed)
+            is_final_v1 = (cl.track == "V1") and (cl.start_ms + cl.duration_ms >= total - 5)
+            # Ensure finite videos / animated clips / final ending-hold V1 never drop out 1 frame early before -t duration
+            pad_extra = tail + (0.6 if (is_final_v1 or animated_mp4 is not None or a.kind == "video") else 0.0)
+            hold = f",tpad=stop_mode=clone:stop_duration={pad_extra}" if pad_extra > 0 else ""
+            trim_d = d + tail + (0.25 if is_final_v1 else 0.0)
             graph.append(
-                f"[{idx}:v]setpts=(PTS-STARTPTS)/{cl.speed},fps={fps},scale={ww}:{hh}:force_original_aspect_ratio=increase,crop={ww}:{hh},setsar=1"
-                + effects(cl, ww, hh, fps)
-                + f",trim=duration={d}"
-                + blend
+                f"[{idx}:v]setpts=(PTS-STARTPTS)/{spd_expr},fps={fps},scale={ww}:{hh}:force_original_aspect_ratio=increase,crop={ww}:{hh},setsar=1"
+                + eff_filter
                 + hold
+                + f",trim=duration={trim_d}"
+                + blend
                 + f",setpts=PTS-STARTPTS+{start}/TB[v{idx}]"
             )
             graph.append(

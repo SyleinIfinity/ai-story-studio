@@ -223,9 +223,19 @@ def timing_hash(c, cid):
     }
     return fingerprint(
         [
-            (l.id, l.text, l.pause_ms, latest.get(l.id))
+            (
+                l.id,
+                l.text,
+                getattr(l, "pause_before_ms", 0),
+                l.pause_ms,
+                latest.get(l.id),
+            )
             for s in ch.segments
             for l in s.lines
+        ]
+        + [
+            (sh.id, sh.anticipation_ms, sh.reaction_hold_ms)
+            for sh in ch.storyboard
         ]
     )
 

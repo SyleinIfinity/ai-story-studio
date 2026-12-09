@@ -51,6 +51,50 @@ def status() -> dict[str, Any]:
     return {"installed": True, "path": str(exe), "version": ver, "recognizer": "phonetic"}
 
 
+def resolve_dialogue_source(
+    *,
+    kind: str,
+    dialogue_source: str = "",
+    speaker: str = "",
+    actual_speaker: str = "",
+    visible_characters: list[str] | tuple[str, ...] | None = None,
+    active_speaker: str = "",
+    mouth_animation_enabled: bool = False,
+) -> tuple[str, str]:
+    """Resolve effective ``dialogue_source`` safely for both V2.1 and legacy projects.
+
+    Rules:
+    - Narration lines always resolve to ``narration``.
+    - Explicit non-empty sources (other than the legacy V2 default ``"narration"`` on a
+      ``kind=="dialogue"`` line) are ALWAYS preserved verbatim (e.g. ``off_screen_dialogue``,
+      ``supernatural_impersonation``, ``internal_thought``, ``illusory_visual_performance``).
+    - Legacy ``kind=="dialogue"`` lines whose ``dialogue_source`` is unset (``""``) or was
+      backfilled with the V2 default ``"narration"`` are resolved conservatively:
+      * ``on_screen_dialogue`` ONLY when ``mouth_animation_enabled`` is True AND the
+        speaker is explicitly present in ``visible_characters`` AND matches ``active_speaker``
+        (if set).
+      * Otherwise ``off_screen_dialogue`` so off-screen or unconscious characters NEVER
+        get wrongly inferred as on-screen speakers.
+    """
+    src = (dialogue_source or "").strip()
+    if kind == "narration":
+        return "narration", "explicit_narration_kind"
+    if src:
+        # Preserve EVERY explicit non-empty dialogue_source verbatim (including explicit "narration")
+        return src, "explicit_dialogue_source"
+    # Legacy dialogue line with unset ("") dialogue_source: resolve conservatively
+    eff_speaker = (actual_speaker or speaker or "").strip()
+    vis = set(visible_characters or [])
+    if (
+        mouth_animation_enabled
+        and eff_speaker
+        and eff_speaker in vis
+        and (not active_speaker or active_speaker == eff_speaker)
+    ):
+        return "on_screen_dialogue", "legacy_dialogue_inferred_visible"
+    return "off_screen_dialogue", "legacy_dialogue_not_visible"
+
+
 def should_animate_mouth(
     dialogue_source: str,
     actual_speaker: str,

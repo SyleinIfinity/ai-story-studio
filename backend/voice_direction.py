@@ -511,26 +511,94 @@ def stitch_phrases(
     }
 
 
-def score_take_acoustics(wav: np.ndarray, sr: int, spoken_text: str, has_cue: bool = False) -> dict[str, Any]:
-    """Technical acoustic diagnostics for multi-take ranking (not a substitute for human ears)."""
+def screen_take_technical(
+    wav: np.ndarray,
+    sr: int,
+    spoken_text: str,
+    *,
+    has_cue: bool = False,
+    asr_differences: list[dict[str, Any]] | None = None,
+    word_error_rate: float | None = None,
+    max_wer: float = 0.20,
+) -> dict[str, Any]:
+    """Objective technical screening for a speech take.
+
+    Strictly separates technical integrity (clipping, duration bounds, silence ratio,
+    ASR missing/repeated/substituted words) from subjective dramatic performance.
+    A passing technical screen does NOT prove emotional naturalness.
+    """
     dur_s = len(wav) / max(1, sr)
     rms = float(np.sqrt(np.mean(wav ** 2))) if wav.size else 0.0
+    peak = float(np.max(np.abs(wav))) if wav.size else 0.0
+    peak_db = float(20.0 * math.log10(peak + 1e-12)) if wav.size else -120.0
+    clipping = peak >= 0.995
+    lead_ms, tail_ms = measure_edge_silence_ms(wav, sr)
     win = max(1, sr // 20)
     n = wav.size // win
     dyn_db = 0.0
-    if n > 4:
+    silence_ratio = 1.0
+    if n > 0:
         frames = np.sqrt(np.mean(wav[: n * win].reshape(n, win) ** 2, axis=1))
         active = frames[frames > 0.008]
+        silence_ratio = float(1.0 - (active.size / max(1, n)))
         if active.size > 4:
-            dyn_db = float(20 * np.log10((np.percentile(active, 90) + 1e-9) / (np.percentile(active, 10) + 1e-9)))
+            dyn_db = float(
+                20.0 * np.log10((np.percentile(active, 90) + 1e-9) / (np.percentile(active, 10) + 1e-9))
+            )
+
     n_words = max(1, len(spoken_text.split()))
     cue_extra = 0.65 if has_cue else 0.0
-    sane = (max(0.35, n_words * 0.15) <= dur_s <= max(1.8, n_words * 0.60 + cue_extra + 0.8)) and rms >= 0.012
-    score = (dyn_db if sane else -100.0) + (2.0 if 0.22 * n_words <= dur_s <= 0.44 * n_words + cue_extra else 0.0)
+    min_dur = max(0.35, n_words * 0.14)
+    max_dur = max(1.8, n_words * 0.62 + cue_extra + 0.9)
+    duration_ok = min_dur <= dur_s <= max_dur
+
+    failures: list[str] = []
+    if not duration_ok:
+        failures.append(f"invalid_duration:{dur_s:.2f}s_outside_{min_dur:.2f}..{max_dur:.2f}s")
+    if rms < 0.012:
+        failures.append(f"too_quiet_rms:{rms:.4f}")
+    if clipping:
+        failures.append(f"clipping_peak_db:{peak_db:.2f}")
+    if silence_ratio > 0.65 and dur_s > 1.2:
+        failures.append(f"excessive_silence_ratio:{silence_ratio:.2f}")
+    if asr_differences:
+        severe = [d for d in asr_differences if d.get("type") in ("delete", "insert", "replace")]
+        if severe:
+            failures.append(f"asr_discrepancies:{len(severe)}")
+    if word_error_rate is not None and word_error_rate > max_wer:
+        failures.append(f"asr_wer_high:{word_error_rate:.2f}>{max_wer:.2f}")
+
+    passed = len(failures) == 0
     return {
+        "technical_pass": passed,
+        "technical_failures": failures,
         "duration_s": round(dur_s, 3),
         "rms": round(rms, 4),
+        "peak_db": round(peak_db, 2),
+        "clipping": clipping,
+        "leading_silence_ms": lead_ms,
+        "trailing_silence_ms": tail_ms,
+        "silence_ratio": round(silence_ratio, 3),
         "dynamic_range_db": round(dyn_db, 2),
+        "word_error_rate": round(word_error_rate, 3) if word_error_rate is not None else None,
+        "asr_status": "screened" if word_error_rate is not None else "unassessed",
+        "performance_assessment": "NOT_ASSESSED_BY_TECHNICAL_SCREEN",
+    }
+
+
+def score_take_acoustics(wav: np.ndarray, sr: int, spoken_text: str, has_cue: bool = False) -> dict[str, Any]:
+    """Technical acoustic diagnostics for multi-take screening (never proves emotional acting)."""
+    screen = screen_take_technical(wav, sr, spoken_text, has_cue=has_cue)
+    dur_s = screen["duration_s"]
+    dyn_db = screen["dynamic_range_db"]
+    n_words = max(1, len(spoken_text.split()))
+    cue_extra = 0.65 if has_cue else 0.0
+    sane = screen["technical_pass"]
+    # Rank strictly among technically clean takes; never claim higher dynamic_range_db == better acting
+    tempo_bonus = 2.0 if (0.22 * n_words <= dur_s <= 0.44 * n_words + cue_extra) else 0.0
+    score = (min(dyn_db, 18.0) + tempo_bonus) if sane else -100.0
+    return {
+        **screen,
         "sane": sane,
         "technical_score": round(score, 2),
     }
@@ -583,6 +651,7 @@ def synthesize_directed(
                 diag["seed"] = seed
                 candidates.append((diag["technical_score"], take_idx, wav, diag))
 
+            all_failed = not any(c[3].get("technical_pass") for c in candidates)
             if selected_take and 1 <= selected_take <= len(candidates):
                 chosen = candidates[selected_take - 1]
             else:
@@ -603,6 +672,7 @@ def synthesize_directed(
                 "index": ph["index"],
                 "spoken_text": ph["spoken_text"],
                 "selected_take": chosen_take_idx,
+                "all_takes_failed": all_failed,
                 "takes": [c[3] for c in candidates],
                 "sampling": ph["sampling"],
                 "speaking_rate": ph["speaking_rate"],

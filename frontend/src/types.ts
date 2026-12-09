@@ -54,12 +54,34 @@ export interface VoiceDirection {
   timbre: '' | 'dark_presence' | 'intimate'
   phrases: PhraseDirection[]
 }
+export interface AnimationProfile {
+  version: string
+  method: 'sprite_expression' | 'character_sprite' | 'procedural_benchmark_only'
+  forbid_procedural_fallback: boolean
+  enable_blink: boolean
+  enable_micro_expression: boolean
+  enable_camera_shift_breathing: boolean
+  mouth_sprite_dir: string
+  style_id: string
+}
 export interface Line {
   id: string
   kind: 'narration' | 'dialogue'
   speaker: string
+  actual_speaker?: string
+  apparent_speaker?: string
+  listener?: string
+  dialogue_source?:
+    | ''
+    | 'narration'
+    | 'on_screen_dialogue'
+    | 'off_screen_dialogue'
+    | 'internal_thought'
+    | 'supernatural_impersonation'
+    | 'illusory_visual_performance'
   text: string
   emotion: string
+  pause_before_ms?: number
   pause_ms: number
   direction?: VoiceDirection | null
 }
@@ -141,6 +163,12 @@ export interface Shot {
   mouth_animation_enabled?: boolean
   mouth_anchor?: Record<string, number> | null
   eye_anchor?: Record<string, number> | null
+  listener_eye_anchor?: Record<string, number> | null
+  character_id?: string
+  animation_profile_version?: string
+  resting_mouth_state?: 'closed' | 'source_open_needs_plate'
+  emotion_valence?: number
+  focus_lighting_strength?: number
   effect: string
   duration_ms: number
   asset_id: string
@@ -191,6 +219,8 @@ export interface Meta {
   speech_provider?: string
   visual_quality?: string
   visual_style: string
+  style_id?: string
+  animation_profile?: AnimationProfile
   level: string
 }
 export interface FlowRequest {

@@ -370,6 +370,187 @@ export function Production() {
                         }
                       />
                     </Field>
+                    <details className="row-detail">
+                      <summary>
+                        Chỉ đạo ống kính &amp; Hoạt hình 2D ·{' '}
+                        {sh.mouth_animation_enabled
+                          ? `Bật lip-sync (${sh.character_id || sh.active_speaker || 'chưa chọn'})`
+                          : 'Tĩnh / Phản ứng'}
+                      </summary>
+                      <div className="pair">
+                        <Field label="Nhân vật nói chính (active_speaker)">
+                          <input
+                            value={sh.active_speaker || ''}
+                            placeholder="vd: nuong, mother, long, father"
+                            onChange={(e) =>
+                              editShot(sh.id, {
+                                active_speaker: e.target.value,
+                              })
+                            }
+                          />
+                        </Field>
+                        <Field label="Ghi chú chủ thể lấy nét (metadata)">
+                          <input
+                            value={sh.focus_subject || ''}
+                            placeholder="vd: nuong, mother_hand"
+                            onChange={(e) =>
+                              editShot(sh.id, { focus_subject: e.target.value })
+                            }
+                          />
+                        </Field>
+                      </div>
+                      <Field label="Nhân vật có mặt trong khung (phân cách bằng dấu phẩy)">
+                        <input
+                          defaultValue={(sh.visible_characters || []).join(', ')}
+                          key={sh.id + '-' + (sh.visible_characters || []).join(',')}
+                          placeholder="vd: nuong, mother, long"
+                          onBlur={(e) =>
+                            editShot(sh.id, {
+                              visible_characters: e.target.value
+                                .split(',')
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                            })
+                          }
+                        />
+                      </Field>
+                      <div className="pair">
+                        <Field label="Đón hình trước thoại (anticipation_ms)">
+                          <input
+                            type="number"
+                            min={0}
+                            max={10000}
+                            step={50}
+                            value={sh.anticipation_ms || 0}
+                            onChange={(e) =>
+                              editShot(sh.id, {
+                                anticipation_ms: +e.target.value,
+                              })
+                            }
+                          />
+                        </Field>
+                        <Field label="Giữ nhịp phản ứng sau thoại (reaction_hold_ms)">
+                          <input
+                            type="number"
+                            min={0}
+                            max={10000}
+                            step={50}
+                            value={sh.reaction_hold_ms || 0}
+                            onChange={(e) =>
+                              editShot(sh.id, {
+                                reaction_hold_ms: +e.target.value,
+                              })
+                            }
+                          />
+                        </Field>
+                      </div>
+                      <label className="check">
+                        <input
+                          type="checkbox"
+                          checked={!!sh.mouth_animation_enabled}
+                          onChange={(e) =>
+                            editShot(sh.id, {
+                              mouth_animation_enabled: e.target.checked,
+                            })
+                          }
+                        />
+                        Bật hoạt hình miệng sprite 2D (theo Rhubarb &amp; kiểm soát người nói)
+                      </label>
+                      {sh.mouth_animation_enabled && (
+                        <>
+                          <div className="pair">
+                            <Field label="Trạng thái miệng gốc khi nghỉ">
+                              <select
+                                value={sh.resting_mouth_state || 'closed'}
+                                onChange={(e) =>
+                                  editShot(sh.id, {
+                                    resting_mouth_state: e.target
+                                      .value as Shot['resting_mouth_state'],
+                                  })
+                                }
+                              >
+                                <option value="closed">
+                                  Miệng gốc đã khép kín
+                                </option>
+                                <option value="source_open_needs_plate">
+                                  Miệng gốc hơi hé (ghép lớp khép chuẩn)
+                                </option>
+                              </select>
+                            </Field>
+                            <Field label="Mã nhân vật sprite">
+                              <input
+                                value={sh.character_id || sh.active_speaker || ''}
+                                onChange={(e) =>
+                                  editShot(sh.id, {
+                                    character_id: e.target.value,
+                                  })
+                                }
+                              />
+                            </Field>
+                          </div>
+                          <JsonEdit
+                            label="Điểm neo miệng (mouth_anchor: x, y, width, height)"
+                            value={
+                              sh.mouth_anchor || {
+                                x: 0.5,
+                                y: 0.48,
+                                width: 0.048,
+                                height: 0.032,
+                              }
+                            }
+                            onSave={(v) => {
+                              if (
+                                !v ||
+                                typeof v !== 'object' ||
+                                !Number.isFinite((v as Record<string, number>).x) ||
+                                !Number.isFinite((v as Record<string, number>).y)
+                              )
+                                throw Error()
+                              editShot(sh.id, {
+                                mouth_anchor: v as Record<string, number>,
+                              })
+                            }}
+                          />
+                          <JsonEdit
+                            label="Điểm neo mắt (eye_anchor)"
+                            value={
+                              sh.eye_anchor || {
+                                left_x: 0.46,
+                                left_y: 0.34,
+                                right_x: 0.54,
+                                right_y: 0.34,
+                                width: 0.03,
+                                height: 0.018,
+                              }
+                            }
+                            onSave={(v) => {
+                              if (!v || typeof v !== 'object') throw Error()
+                              editShot(sh.id, {
+                                eye_anchor: v as Record<string, number>,
+                              })
+                            }}
+                          />
+                        </>
+                      )}
+                      {d.ch.timeline.clips.some((cl) => cl.shot_id === sh.id) && (
+                        <button
+                          onClick={() =>
+                            d.run(() =>
+                              d.task({
+                                kind: 'render',
+                                provider: 'local',
+                                chapter_ids: [d.cid],
+                                shot_id: sh.id,
+                                preview: true,
+                              }),
+                            )
+                          }
+                        >
+                          <Play />
+                          Kết xuất xem thử cảnh này (kèm hoạt hình)
+                        </button>
+                      )}
+                    </details>
                   </details>
                 ))}
               </>
@@ -820,6 +1001,86 @@ export function Production() {
                   }
                 />
               </Field>
+              <h3>Chuẩn hoạt hình 2D thống nhất (Animation Profile)</h3>
+              <div className="pair">
+                <Field label="Mã phong cách chuẩn (style_id)">
+                  <input
+                    value={d.w.content.metadata.style_id || ''}
+                    placeholder="vd: TCGH-2D-CEL-v2.1"
+                    onChange={(e) =>
+                      d.edit((w) => {
+                        w.content.metadata.style_id = e.target.value
+                      })
+                    }
+                  />
+                </Field>
+                <Field label="Phương pháp hoạt hình miệng">
+                  <select
+                    value={
+                      d.w.content.metadata.animation_profile?.method ||
+                      'sprite_expression'
+                    }
+                    onChange={(e) =>
+                      d.edit((w) => {
+                        const ap = w.content.metadata.animation_profile || {
+                          version: 'v2.1-sprite-expression',
+                          method: 'sprite_expression',
+                          forbid_procedural_fallback: true,
+                          enable_blink: true,
+                          enable_micro_expression: true,
+                          enable_camera_shift_breathing: false,
+                          mouth_sprite_dir: '',
+                          style_id: w.content.metadata.style_id || '',
+                        }
+                        w.content.metadata.animation_profile = {
+                          ...ap,
+                          method: e.target.value as
+                            | 'sprite_expression'
+                            | 'character_sprite'
+                            | 'procedural_benchmark_only',
+                        }
+                      })
+                    }
+                  >
+                    <option value="sprite_expression">
+                      Sprite vẽ tay + Biểu cảm cục bộ (Chuẩn V2.1)
+                    </option>
+                    <option value="character_sprite">
+                      Chỉ Sprite miệng vẽ tay theo nhân vật
+                    </option>
+                  </select>
+                </Field>
+              </div>
+              <Field label="Thư mục gói Sprite nhân vật (mouth_sprite_dir)">
+                <input
+                  value={
+                    d.w.content.metadata.animation_profile?.mouth_sprite_dir ||
+                    ''
+                  }
+                  placeholder="vd: production/v2.1/sprites"
+                  onChange={(e) =>
+                    d.edit((w) => {
+                      const ap = w.content.metadata.animation_profile || {
+                        version: 'v2.1-sprite-expression',
+                        method: 'sprite_expression',
+                        forbid_procedural_fallback: true,
+                        enable_blink: true,
+                        enable_micro_expression: true,
+                        enable_camera_shift_breathing: false,
+                        mouth_sprite_dir: '',
+                        style_id: w.content.metadata.style_id || '',
+                      }
+                      w.content.metadata.animation_profile = {
+                        ...ap,
+                        mouth_sprite_dir: e.target.value,
+                      }
+                    })
+                  }
+                />
+              </Field>
+              <small className="muted">
+                Chế độ sản xuất luôn cấm hạ cấp tự động về miệng hình học cơ bản.
+              </small>
               <button
                 onClick={() =>
                   d.run(async () => {
@@ -924,6 +1185,52 @@ function VoiceDirectionPanel({ sid }: { sid: string }) {
               {l.id} · {l.speaker} · {l.text.slice(0, 60)}
               {l.direction ? ' · Có chỉ đạo' : ''}
             </summary>
+            <div className="pair">
+              <Field label="Nguồn thoại (kiểm soát lip-sync)">
+                <select
+                  value={l.dialogue_source || ''}
+                  onChange={(e) =>
+                    d.edit((w) => {
+                      const target = w.content.chapters[d.cid].segments
+                        .find((s) => s.id === sid)
+                        ?.lines.find((x) => x.id === l.id)
+                      if (target)
+                        target.dialogue_source = e.target
+                          .value as Line['dialogue_source']
+                    })
+                  }
+                >
+                  <option value="">Tự động theo loại lời đọc</option>
+                  <option value="narration">Lời dẫn chuyện (không mở miệng)</option>
+                  <option value="on_screen_dialogue">Thoại trực tiếp trong khung</option>
+                  <option value="off_screen_dialogue">Thoại ngoài khung hình</option>
+                  <option value="supernatural_impersonation">
+                    Giả giọng siêu nhiên (chặn lip-sync)
+                  </option>
+                  <option value="illusory_visual_performance">
+                    Ảo ảnh hiện hình (chỉ mở miệng nhân vật giả)
+                  </option>
+                  <option value="internal_thought">Độc thoại nội tâm</option>
+                </select>
+              </Field>
+              <Field label="Khoảng nghỉ trước dòng trên timeline (ms)">
+                <input
+                  type="number"
+                  min="0"
+                  max="15000"
+                  step="50"
+                  value={l.pause_before_ms || 0}
+                  onChange={(e) =>
+                    d.edit((w) => {
+                      const target = w.content.chapters[d.cid].segments
+                        .find((s) => s.id === sid)
+                        ?.lines.find((x) => x.id === l.id)
+                      if (target) target.pause_before_ms = +e.target.value
+                    })
+                  }
+                />
+              </Field>
+            </div>
             <div className="pair">
               <Field label="Cảm xúc">
                 <input
@@ -1656,6 +1963,21 @@ export function Timeline({ audio }: { audio: boolean }) {
             {k === 'duck' ? 'Hạ nhạc khi có lời' : 'Chuẩn hóa âm lượng'}
           </label>
         ))}
+        <Field label="Giữ hình kết phim (ending_hold_ms)">
+          <input
+            type="number"
+            min={0}
+            max={15000}
+            step={100}
+            value={tl.ending_hold_ms || 0}
+            onChange={(e) =>
+              d.edit((w) => {
+                w.content.chapters[d.cid].timeline.ending_hold_ms =
+                  +e.target.value
+              })
+            }
+          />
+        </Field>
       </div>
       {clip && (
         <div className="inspector">
@@ -1720,6 +2042,58 @@ export function Timeline({ audio }: { audio: boolean }) {
                 </Field>
               ))}
           </div>
+          {clip.track.startsWith('A') && (
+            <div className="pair">
+              <Field label="Định vị không gian stereo (-1 trái · +1 phải)">
+                <input
+                  type="number"
+                  min={-1}
+                  max={1}
+                  step={0.05}
+                  value={clip.pan ?? 0}
+                  onChange={(e) => set({ pan: +e.target.value })}
+                />
+              </Field>
+              <Field label="Không gian âm học (perspective)">
+                <select
+                  value={clip.perspective || ''}
+                  onChange={(e) => set({ perspective: e.target.value })}
+                >
+                  <option value="">Mặc định</option>
+                  <option value="center">Trung tâm (dẫn chuyện)</option>
+                  <option value="room_close">Cận trong buồng gỗ</option>
+                  <option value="room_door_left">Cửa gỗ bên trái</option>
+                  <option value="room_bed_right">Giường bên phải</option>
+                  <option value="outside_distant">Ngoài sân / sau cửa</option>
+                  <option value="bolt_resonance">Vọng trong thớ gỗ then</option>
+                </select>
+              </Field>
+            </div>
+          )}
+          {clip.track === 'V1' && (
+            <div className="pair">
+              <Field label="J-Cut (âm vào trước hình, ms)">
+                <input
+                  type="number"
+                  min={0}
+                  max={5000}
+                  step={50}
+                  value={clip.j_cut_ms ?? 0}
+                  onChange={(e) => set({ j_cut_ms: +e.target.value })}
+                />
+              </Field>
+              <Field label="L-Cut (âm kéo qua cảnh sau, ms)">
+                <input
+                  type="number"
+                  min={0}
+                  max={5000}
+                  step={50}
+                  value={clip.l_cut_ms ?? 0}
+                  onChange={(e) => set({ l_cut_ms: +e.target.value })}
+                />
+              </Field>
+            </div>
+          )}
           {clip.track === 'V4' ? (
             <>
               <p>

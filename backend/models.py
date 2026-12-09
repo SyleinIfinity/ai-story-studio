@@ -75,6 +75,21 @@ class Project(Model):
     chapters: list[ChapterRef] = Field(min_length=1)
 
 
+class AnimationProfile(Model):
+    version: str = Field("v2.1-sprite-expression", min_length=1, max_length=80)
+    method: Literal[
+        "sprite_expression",
+        "character_sprite",
+        "procedural_benchmark_only",
+    ] = "sprite_expression"
+    forbid_procedural_fallback: bool = True
+    enable_blink: bool = True
+    enable_micro_expression: bool = True
+    enable_camera_shift_breathing: bool = False
+    mouth_sprite_dir: str = Field("", max_length=500)
+    style_id: str = Field("", max_length=80)
+
+
 class Metadata(Model):
     genre: str = "Kinh dị"
     additional_genres: list[str] = []
@@ -89,6 +104,8 @@ class Metadata(Model):
     restrictions: str = ""
     instructions: str = ""
     visual_style: str = "Minh họa điện ảnh"
+    style_id: str = Field("", max_length=80)
+    animation_profile: AnimationProfile = Field(default_factory=AnimationProfile)
     image_provider: Literal["auto", "codex", "agy", "flow"] = "auto"
     pacing: Literal["slow", "balanced", "fast"] = "balanced"
     speech_provider: Literal["auto", "local", "free-tts", "piper", "vieneu"] = "auto"
@@ -159,6 +176,7 @@ class VoiceDirection(Model):
 
 
 DialogueSource = Literal[
+    "",
     "narration",
     "on_screen_dialogue",
     "off_screen_dialogue",
@@ -184,7 +202,7 @@ class Line(Model):
     actual_speaker: str = ""
     apparent_speaker: str = ""
     listener: str = ""
-    dialogue_source: DialogueSource = "narration"
+    dialogue_source: DialogueSource = ""
     text: str = Field(min_length=1)
     emotion: str = ""
     pause_before_ms: int = Field(0, ge=0, le=30000)
@@ -268,6 +286,13 @@ class Shot(Model):
     mouth_animation_enabled: bool = False
     mouth_anchor: dict[str, float] | None = None
     eye_anchor: dict[str, float] | None = None
+    listener_eye_anchor: dict[str, float] | None = None
+    character_id: str = ""
+    animation_profile_version: str = ""
+    resting_mouth_state: Literal["closed", "source_open_needs_plate"] = "closed"
+    shot_facing: Literal["", "left", "right", "front"] = ""
+    emotion_valence: float = Field(0.0, ge=-1.0, le=1.0)
+    focus_lighting_strength: float = Field(0.0, ge=0.0, le=0.5)
     asset_id: str = ""
     effect: Effect = "zoom-in"
     duration_ms: int = Field(5000, ge=1, le=86400000)

@@ -46,3 +46,21 @@ Load **only 1–3 skills** matching the current scene, character, shot, or stage
 - **Voice Acting (P0):** Distinguish speech intelligibility, Vietnamese lexical-tone accuracy, natural prosody, emotional performance, character voice consistency, and audio engineering quality. **Never** treat acceptable LUFS, WER, or clipping metrics as proof of convincing acting. Map every direction only to genuinely supported TTS controls (and never synthesize acting instructions as spoken text or pitch-shift Vietnamese tones).
 - **Cinematic Direction:** Every shot must specify narrative purpose, visible characters, active speaker, focus subject, camera framing, character action, and continuity state rather than passively illustrating narration.
 - **Visual Style:** Preserve each project's locked visual style (for *Then Cửa Giữ Hồn*: mature hand-drawn 2D cel-shaded cartoon style, clean outlines, adult proportions, zero embedded text). Preserve the three-studio architecture (Story Studio, Audio Studio, Video Studio).
+
+## 5. Permanent Autonomous Quality Control Policy
+
+Apply this mandatory 7-step improvement loop to every major production stage (screenplay, voice performance, visual style, character animation, storyboard/timing, application integration, and pilot/final renders):
+
+1. **Define Quality Requirements:** State narrative/technical purpose, 1–3 relevant skills, continuity locks, and observable acceptance criteria before generating.
+2. **Produce Candidate:** Never auto-accept the first generated output; isolate experimental variants outside canonical production paths.
+3. **Evidence-Based Self-Review:** Inspect actual decoded frames, 400% facial crops, transcripts, timing data, and test results. Technical completion (exit code 0, passing unit tests, generated files) NEVER proves artistic quality.
+4. **Independent Review (`codex exec -s read-only`):** Invoke Codex strictly read-only with bounded context and without anchoring bias for screenplay criticism, 400% animation/visual QA, technical architecture review, and pilot assessment. Never delegate bulk content generation to Codex or create AGY↔Codex loops.
+5. **Resolve Findings:** Confirm root causes, implement fixes for valid findings, and justify rejected/deferred notes with concrete evidence.
+6. **Re-Evaluate:** Re-render and inspect corrected outputs against the previous baseline within a bounded iteration budget (normally 2–3 substantive rounds). Never mark an unresolved P0 defect passed merely because iterations ended.
+7. **Accept or Reject (15-Category 1–5 Rubric):** Score each category independently with evidence (`NOT ASSESSED` when agent tools cannot perceive a quality, e.g., subjective emotional speech listening). Zero unresolved P0 defects is mandatory.
+
+### Versioned Style & Animation Propagation
+- Lock `metadata.style_id` and `metadata.animation_profile` (`v2.1-sprite-expression`) in project metadata.
+- Production rendering forbids silent fallback to rejected geometric procedural mouths (`forbid_procedural_fallback=True`).
+- Whenever canonical visual or animation standards change, invalidate incompatible derived caches (`animated_shots/`), rebuild affected footage, and verify neighboring shots for consistency.
+- Human review is a final creative gate (especially for subjective emotional speech), NEVER the primary defect discovery mechanism.
