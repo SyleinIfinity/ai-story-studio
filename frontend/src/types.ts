@@ -11,6 +11,49 @@ export interface Project {
   language: string
   chapters: Ref[]
 }
+export interface PhraseDirection {
+  text: string
+  emotion?: string
+  intensity?: number
+  narrative_purpose?: string
+  emphasis?: string[]
+  delivery?: string
+  cue?: '' | 'cười' | 'thở dài' | 'hắng giọng'
+  cue_isolated?: boolean
+  speaking_rate?: number
+  pause_before_ms?: number
+  pause_after_ms?: number
+  gain_db?: number
+  temperature?: number | null
+  top_p?: number | null
+  top_k?: number | null
+  repetition_penalty?: number | null
+  seed?: number | null
+  timbre?: '' | 'dark_presence' | 'intimate'
+}
+export interface VoiceDirection {
+  emotion: string
+  intensity: number
+  narrative_purpose: string
+  delivery: string
+  emphasis: string[]
+  cue: '' | 'cười' | 'thở dài' | 'hắng giọng'
+  cue_isolated: boolean
+  speaking_rate: number
+  pause_before_ms: number
+  pause_after_ms: number | null
+  gain_db: number
+  voice_reference: string
+  phoneme_overrides: Record<string, string>
+  takes: number
+  selected_take: number | null
+  temperature: number | null
+  top_p: number | null
+  top_k: number | null
+  repetition_penalty: number | null
+  timbre: '' | 'dark_presence' | 'intimate'
+  phrases: PhraseDirection[]
+}
 export interface Line {
   id: string
   kind: 'narration' | 'dialogue'
@@ -18,6 +61,7 @@ export interface Line {
   text: string
   emotion: string
   pause_ms: number
+  direction?: VoiceDirection | null
 }
 export interface Segment extends Ref {
   stage: string
@@ -217,6 +261,16 @@ export interface Home {
     piper: boolean
     piper_voices: string[]
     free_tts: boolean
+    voice_direction?: Record<
+      string,
+      {
+        label: string
+        supported: string[]
+        supported_cues: string[]
+        conditional: string[]
+        unsupported: Record<string, string>
+      }
+    >
   }
   open: Workspace | null
   ffmpeg: boolean
@@ -239,6 +293,12 @@ export interface Task {
     revision?: string
     path?: string
     asset_id?: string
+    takes?: { take: number; asset_id: string; duration_ms: number }[]
+    voice_direction?: {
+      applied_controls: string[]
+      unsupported_controls: { control: string; reason: string }[]
+      warnings: string[]
+    }
   }
 }
 export const names = {

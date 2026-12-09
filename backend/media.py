@@ -5,11 +5,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from . import free_tts, vieneu
+from . import free_tts, vieneu, voice_direction
 
 from PIL import Image
 
-from .models import Asset, Voice, uid
+from .models import Asset, Voice, VoiceDirection, uid
 from .storage import APP, StudioError, Waiting, fingerprint
 
 TRACKS = {
@@ -200,8 +200,11 @@ def dependencies(c):
                     [beat.purpose, beat.line_ids]
                 )
             for l in s.lines:
+                line_payload = [l.text, l.speaker, l.kind, l.emotion]
+                if l.direction is not None:
+                    line_payload.append(l.direction.model_dump())
                 values[f"line:{cid}:{l.id}"] = values["line:" + l.id] = fingerprint(
-                    [l.text, l.speaker, l.kind, l.emotion]
+                    line_payload
                 )
                 values["voice:" + l.speaker] = fingerprint(
                     voice_config(c.voices.get(l.speaker, Voice()))
@@ -263,6 +266,7 @@ def capabilities():
         "piper": bool(piper_models()),
         "piper_voices": list(piper_models()),
         "free_tts": free_tts.configured(),
+        "voice_direction": voice_direction.provider_capabilities(),
         "policy": "free_only",
         "google": (
             "Đã cấu hình. Kiểm tra thanh toán trước từng lời đọc."
@@ -321,23 +325,198 @@ def local_speech(job, path, text, language, voice):
     return {"source": "espeak", "script": fingerprint(text), "words": words}
 
 
+def _synth_directed_line(
+    job,
+    out_path,
+    provider,
+    language,
+    line_text,
+    voice,
+    direction,
+    worker=None,
+    base_emotion="",
+    default_pause_ms=250,
+):
+    plan = voice_direction.compile_plan(
+        line_text=line_text,
+        direction=direction,
+        provider=provider,
+        language=language,
+        voice_style=voice.style,
+        base_emotion=base_emotion,
+        default_pause_ms=default_pause_ms,
+    )
+    active_voice = voice
+    if provider == "vieneu" and plan["voice_reference"]:
+        info = worker.info if worker else vieneu.installed()
+        if plan["voice_reference"] in info.get("voices", {}):
+            active_voice = voice.model_copy(update={"vieneu_voice": plan["voice_reference"]})
+    elif provider == "free-tts" and plan["voice_reference"]:
+        active_voice = voice.model_copy(update={"name": plan["voice_reference"]})
+
+    def synth_phrase(target_wav, ph, seed):
+        if provider == "vieneu":
+            if not worker:
+                raise StudioError("Thiếu tiến trình VieNeu.")
+            return worker.speak(
+                target_wav,
+                ph["synth_input"],
+                active_voice.vieneu_voice,
+                temperature=ph["sampling"]["temperature"],
+                top_k=ph["sampling"]["top_k"],
+                top_p=ph["sampling"]["top_p"],
+                repetition_penalty=ph["sampling"]["repetition_penalty"],
+                phoneme_dict=plan["phoneme_overrides"] or None,
+                seed=seed,
+            )
+        if provider == "free-tts":
+            free_tts.synthesize(target_wav, ph["synth_input"], active_voice.name)
+            return {"voice": active_voice.name, "model": free_tts.MODEL}
+        if provider == "piper":
+            piper_speech(job, target_wav, ph["synth_input"], active_voice)
+            return {"voice": active_voice.name}
+        if provider == "local":
+            local_speech(job, target_wav, ph["synth_input"], language, active_voice)
+            return {"voice": active_voice.name}
+        raise StudioError("Nhà cung cấp giọng đọc chưa được hỗ trợ.")
+
+    return voice_direction.synthesize_directed(
+        out_path, plan, synth_phrase, ffmpeg_bin=binary("ffmpeg")
+    )
+
+
 def voice_sample(job, req):
     w = job.w
     p, c, _ = w.load()
-    speaker = req.get("profile_id") or "narrator"
-    voice = c.voices.get(speaker, Voice())
     chapter = c.chapters[req["chapter_id"]]
-    line = next(
-        (l.text for seg in chapter.segments for l in seg.lines if l.speaker == speaker),
-        None,
+    target_line = None
+    if req.get("line_id"):
+        target_line = next(
+            (l for seg in chapter.segments for l in seg.lines if l.id == req["line_id"]),
+            None,
+        )
+        if not target_line:
+            raise StudioError("Không tìm thấy lời đọc để nghe thử.")
+    speaker = req.get("profile_id") or (target_line.speaker if target_line else "narrator")
+    voice = c.voices.get(speaker, Voice())
+    line_text = (
+        target_line.text
+        if target_line
+        else next(
+            (l.text for seg in chapter.segments for l in seg.lines if l.speaker == speaker),
+            None,
+        )
     )
-    if not line and p.language != "Tiếng Việt":
+    if not line_text and p.language != "Tiếng Việt":
         raise StudioError("Hãy thêm một lời đọc bằng ngôn ngữ dự án để thử giọng.")
+    sample = (line_text or "Đây là giọng đọc thử cho câu chuyện của bạn.")[:400]
+    provider = req.get("provider", "local")
+    raw_dir = req.get("direction")
+    direction = (
+        VoiceDirection.model_validate(raw_dir)
+        if isinstance(raw_dir, dict)
+        else (raw_dir if isinstance(raw_dir, VoiceDirection) else (target_line.direction if target_line else None))
+    )
+    takes_n = max(1, min(5, int(req.get("takes") or (direction.takes if direction else 1))))
+
+    if direction is not None or takes_n > 1:
+        base_dir = (direction or VoiceDirection(emotion=target_line.emotion if target_line else "")).model_copy(
+            update={"takes": 1, "selected_take": None}
+        )
+        preview_assets = []
+        last_report = {}
+
+        def run_takes(worker=None):
+            nonlocal last_report
+            for idx in range(1, takes_n + 1):
+                cache = w.path(".studio/cache/" + uid() + ".wav")
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    # Distinct deterministic seed per preview take so user can compare genuine takes
+                    take_phrases = [
+                        ph.model_copy(update={"seed": (ph.seed if ph.seed is not None else 21) + (idx - 1) * 37})
+                        for ph in base_dir.phrases
+                    ]
+                    take_dir = base_dir.model_copy(update={"phrases": take_phrases})
+                    if not take_dir.phrases:
+                        take_dir = take_dir.model_copy(
+                            update={
+                                "phrases": [
+                                    voice_direction.PhraseDirection(
+                                        text=sample,
+                                        emotion=take_dir.emotion,
+                                        intensity=take_dir.intensity,
+                                        narrative_purpose=take_dir.narrative_purpose,
+                                        emphasis=list(take_dir.emphasis),
+                                        delivery=take_dir.delivery,
+                                        cue=take_dir.cue,
+                                        cue_isolated=take_dir.cue_isolated,
+                                        speaking_rate=take_dir.speaking_rate,
+                                        pause_before_ms=take_dir.pause_before_ms,
+                                        pause_after_ms=take_dir.pause_after_ms if take_dir.pause_after_ms is not None else 220,
+                                        gain_db=take_dir.gain_db,
+                                        temperature=take_dir.temperature,
+                                        top_p=take_dir.top_p,
+                                        top_k=take_dir.top_k,
+                                        repetition_penalty=take_dir.repetition_penalty,
+                                        seed=21 + (idx - 1) * 37,
+                                        timbre=take_dir.timbre,
+                                    )
+                                ]
+                            }
+                        )
+                    meta = _synth_directed_line(
+                        job,
+                        cache,
+                        provider,
+                        p.language,
+                        sample,
+                        voice,
+                        take_dir,
+                        worker=worker,
+                        base_emotion=target_line.emotion if target_line else "",
+                    )
+                    last_report = meta.get("voice_direction", {})
+                    job.check()
+                    label = (
+                        f"Nghe thử chỉ đạo · Take {idx} · "
+                        + (voice.vieneu_voice if provider == "vieneu" else voice.name)
+                    )
+                    a = register(
+                        w,
+                        cache,
+                        "narration",
+                        label,
+                        provider,
+                        chapter_id=req["chapter_id"],
+                        parameters={
+                            **meta,
+                            "preview_speaker": speaker,
+                            "preview_line_id": target_line.id if target_line else "",
+                            "preview_take": idx,
+                        },
+                    )
+                    w.mutate(lambda p, c, _a=a: c.assets.append(_a))
+                    preview_assets.append({"take": idx, "asset_id": a.id, "duration_ms": a.duration_ms})
+                finally:
+                    cache.unlink(missing_ok=True)
+
+        if provider == "vieneu":
+            with vieneu.Worker(job) as worker:
+                run_takes(worker)
+        elif provider in ("piper", "free-tts", "local"):
+            run_takes(None)
+        else:
+            raise StudioError("Hãy chọn nguồn giọng đọc để nghe thử.")
+        return {
+            "asset_id": preview_assets[0]["asset_id"],
+            "takes": preview_assets,
+            "voice_direction": last_report,
+        }
+
     cache = w.path(".studio/cache/" + uid() + ".wav")
     cache.parent.mkdir(parents=True, exist_ok=True)
     try:
-        sample = (line or "Đây là giọng đọc thử cho câu chuyện của bạn.")[:220]
-        provider = req.get("provider", "local")
         if provider == "vieneu":
             with vieneu.Worker(job) as worker:
                 worker.speak(cache, sample, voice.vieneu_voice)
@@ -577,7 +756,7 @@ def _generate(job, req, worker=None):
             for referenced in c.characters + c.backgrounds:
                 if referenced.id in s.characters + s.backgrounds:
                     references.extend(referenced.references[-1:])
-        references = list(dict.fromkeys(references))[:4]
+        references = list(dict.fromkeys(references))[:3 if provider == "agy" else 4]
         keys.extend("asset:" + aid for aid in references)
         deps = {k: current[k] for k in keys if k in current}
         old = next(
@@ -693,6 +872,11 @@ def _generate(job, req, worker=None):
                         l.emotion,
                         voice_config(voice),
                         *(
+                            [l.direction.model_dump()]
+                            if l.direction is not None
+                            else []
+                        ),
+                        *(
                             [
                                 worker.info.get("backbone"),
                                 worker.info.get("codec"),
@@ -760,7 +944,20 @@ def _generate(job, req, worker=None):
                     assets.append(a)
                     made.append(a.id)
                     continue
-                if worker:
+                if l.direction is not None:
+                    metadata = _synth_directed_line(
+                        job,
+                        cache,
+                        provider,
+                        p.language,
+                        l.text,
+                        voice,
+                        l.direction,
+                        worker=worker,
+                        base_emotion=l.emotion,
+                        default_pause_ms=l.pause_ms,
+                    )
+                elif worker:
                     metadata = worker.speak(cache, l.text, voice.vieneu_voice)
                 elif provider == "free-tts":
                     free_tts.synthesize(cache, prompt, voice.name)

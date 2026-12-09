@@ -36,6 +36,8 @@ Windows packaging, file dialogs, CLI login and media output still need on-device
 
 ## Open a workspace
 
+Use the local `workspace_parent` in application settings as the parent for new production, sample and benchmark workspaces. The native folder picker opens there when that directory exists. On this installation the parent is `~/Personals/Video-gen`.
+
 1. Choose **Tạo dự án mới**, select an empty local directory, enter a title, choose OneShot or Series and a language. Select the subdirectory checkbox to create a named child inside a nonempty directory.
 2. **Mở dự án** validates an existing workspace. The welcome screen also lists recently opened roots and their timestamps. The app starts without creating a project.
 3. In **Sáng tác truyện**, import a licensed UTF-8 TXT/Markdown manuscript, write manually or review an agent proposal. Narration and dialogue are independently editable under **Phân đoạn**. Create Series chapters in the project explorer.
@@ -72,7 +74,7 @@ Install the optional local neural voice runtime once, then start Studio. The ben
 ./scripts/install-vieneu.sh
 ./launch.sh
 # Reproduce the ten comparison WAVs, two speed auditions and ASR report in a NEW directory
-.venv/bin/python scripts/benchmark_voices.py "$HOME/Documents/VieNeu-comparison-01"
+.venv/bin/python scripts/benchmark_voices.py "$HOME/Personals/Video-gen/VieNeu-comparison-01"
 ```
 
 The installer uses the upstream locked SDK 3.8.7, the FP32 v3 Turbo ONNX graph and the OpenMOSS codec. It uses about 912 MiB for the runtime and 540 MiB for weights in the tested installation. Default paths are `~/.local/share/AIStoryStudio/providers/vieneu-tts` and `~/.local/share/AIStoryStudio/models/vieneu-tts`. Overrides are in `.env.example`. Each local job starts one offline CPU worker, loads the model once and releases it on completion, cancellation or timeout. No service or account is needed. The upstream model card authorizes monetized output with its bundled presets. Retain distribution notices when redistributing the runtime or weights. [SDK](https://github.com/pnnbao97/VieNeu-TTS) · [Model and preset licensing](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) · [Codec](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX)
@@ -127,7 +129,7 @@ Close the project before moving the entire folder. Reopen it in the new location
 The welcome screen can initialize either original Vietnamese sample in a folder you select. To create fully produced sample workspaces, use a new destination outside the source tree:
 
 ```sh
-.venv/bin/python scripts/samples.py "$HOME/Documents/Story Studio demos" --render
+.venv/bin/python scripts/samples.py "$HOME/Personals/Video-gen/Story Studio demos" --render
 ```
 
 The command creates a school horror OneShot and a two-chapter mystery Series, assigns voices, generates local audio, creates mock visuals, builds editable timelines and renders previews. Nonempty destination projects are refused.
@@ -139,6 +141,10 @@ npm --prefix frontend run build
 ```
 
 The Chromium test drives the production build and substitutes a temporary directory for the native folder picker. Other tests exercise file recovery, conflict detection, mock sessions, interruption, provider error handling, actual FFmpeg/FFprobe operations, targeted changes, OTIO parsing and portable project reopening. External account mutation and billable media requests are excluded from the automated suite.
+
+## Voice Direction Engine
+
+Audio Studio includes a reusable Voice Direction layer (`backend/voice_direction.py`) attached optionally to each spoken line (`Line.direction`). It separates canonical script/subtitle text from acting direction (`emotion`, `intensity`, `narrative_purpose`, `delivery`, `emphasis`, semantic `phrases`, pauses, tone-safe speaking rate, dynamics, inline VieNeu cues `[cười]` / `[thở dài]` / `[hắng giọng]`, and multi-take previews). Each provider reports both supported and unsupported controls explicitly via `/api/voice-direction/capabilities`, strips unsupported bracketed tags so acting notes are never spoken aloud, measures isolated speech edge silence before inserting pauses, and avoids pitch shifting to preserve Vietnamese lexical tones.
 
 ## Current limitations
 

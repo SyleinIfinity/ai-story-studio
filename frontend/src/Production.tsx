@@ -27,7 +27,9 @@ import {
   uid,
   type Asset,
   type Clip,
+  type Line,
   type Shot,
+  type VoiceDirection,
 } from './types'
 
 export function AssetPreview({ a }: { a: Asset }) {
@@ -147,6 +149,7 @@ export function Production() {
                   <>
                     <h3>{sub.title}</h3>
                     <LineList sid={sub.id} />
+                    <VoiceDirectionPanel sid={sub.id} />
                   </>
                 ) : (
                   <p className="muted">
@@ -839,6 +842,270 @@ export function Production() {
     </>
   )
 }
+function emptyDirection(line: Line): VoiceDirection {
+  return {
+    emotion: line.emotion || '',
+    intensity: 0.6,
+    narrative_purpose: '',
+    delivery: '',
+    emphasis: [],
+    cue: '',
+    cue_isolated: false,
+    speaking_rate: 1.0,
+    pause_before_ms: 0,
+    pause_after_ms: line.pause_ms ?? 250,
+    gain_db: 0,
+    voice_reference: '',
+    phoneme_overrides: {},
+    takes: 1,
+    selected_take: null,
+    temperature: null,
+    top_p: null,
+    top_k: null,
+    repetition_penalty: null,
+    timbre: '',
+    phrases: [],
+  }
+}
+
+function VoiceDirectionPanel({ sid }: { sid: string }) {
+  const d = useDesk()
+  const seg = d.ch.segments.find((s) => s.id === sid)
+  if (!seg) return null
+  const provider = preferredSpeech(d) || 'vieneu'
+  const caps = d.home.media_policy.voice_direction?.[provider]
+  const patchDir = (lid: string, patch: Partial<VoiceDirection>) =>
+    d.edit((w) => {
+      const target = w.content.chapters[d.cid].segments
+        .find((s) => s.id === sid)
+        ?.lines.find((l) => l.id === lid)
+      if (!target) return
+      target.direction = { ...(target.direction || emptyDirection(target)), ...patch }
+    })
+
+  return (
+    <details className="row-detail">
+      <summary>
+        Chỉ đạo diễn xuất giọng đọc · {seg.lines.filter((l) => l.direction).length}/
+        {seg.lines.length} câu đã chỉ đạo ({provider})
+      </summary>
+      {caps && (
+        <div className="muted" style={{ marginBottom: 10 }}>
+          <div>
+            <strong>Nguồn hiện tại:</strong> {caps.label}
+          </div>
+          <div>
+            <strong>Hỗ trợ thật:</strong> {caps.supported.join(', ')}
+          </div>
+          {Object.keys(caps.unsupported).length > 0 && (
+            <div>
+              <strong>Chưa hỗ trợ (không giả lập):</strong>{' '}
+              {Object.entries(caps.unsupported)
+                .map(([k, v]) => `${k} (${v})`)
+                .join(' · ')}
+            </div>
+          )}
+        </div>
+      )}
+      {seg.lines.map((l) => {
+        const dir = l.direction || emptyDirection(l)
+        const previewTask = d.tasks.find(
+          (t) =>
+            t.kind === 'voice-preview' &&
+            t.params.line_id === l.id &&
+            t.result?.asset_id,
+        )
+        const existingAudio = d.w.content.assets
+          .filter((a) => a.kind === 'audio' && a.line_id === l.id)
+          .at(-1)
+        return (
+          <details className="row-detail" key={l.id}>
+            <summary>
+              {l.id} · {l.speaker} · {l.text.slice(0, 60)}
+              {l.direction ? ' · Có chỉ đạo' : ''}
+            </summary>
+            <div className="pair">
+              <Field label="Cảm xúc">
+                <input
+                  value={dir.emotion}
+                  placeholder="vd: nghẹn ngào, hồi hộp, lạnh gáy"
+                  onChange={(e) => patchDir(l.id, { emotion: e.target.value })}
+                />
+              </Field>
+              <Field label="Cường độ (0–1)">
+                <input
+                  type="number"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  value={dir.intensity}
+                  onChange={(e) => patchDir(l.id, { intensity: +e.target.value })}
+                />
+              </Field>
+            </div>
+            <Field label="Mục đích kể chuyện">
+              <input
+                value={dir.narrative_purpose}
+                placeholder="Vai trò của câu trong nhịp truyện"
+                onChange={(e) =>
+                  patchDir(l.id, { narrative_purpose: e.target.value })
+                }
+              />
+            </Field>
+            <Field label="Chỉ dẫn diễn xuất (tách khỏi lời đọc/phụ đề)">
+              <input
+                value={dir.delivery}
+                placeholder="Không bao giờ được đọc thành tiếng"
+                onChange={(e) => patchDir(l.id, { delivery: e.target.value })}
+              />
+            </Field>
+            <div className="pair">
+              <Field label="Thẻ phi ngôn từ VieNeu">
+                <select
+                  value={dir.cue}
+                  onChange={(e) =>
+                    patchDir(l.id, {
+                      cue: e.target.value as VoiceDirection['cue'],
+                    })
+                  }
+                >
+                  <option value="">Không dùng</option>
+                  <option value="thở dài">[thở dài]</option>
+                  <option value="cười">[cười]</option>
+                  <option value="hắng giọng">[hắng giọng]</option>
+                </select>
+              </Field>
+              <Field label="Số bản thử (takes)">
+                <input
+                  type="number"
+                  min="1"
+                  max="5"
+                  value={dir.takes}
+                  onChange={(e) => patchDir(l.id, { takes: +e.target.value })}
+                />
+              </Field>
+            </div>
+            <div className="pair">
+              <Field label="Tốc độ an toàn thanh điệu (0.85–1.15)">
+                <input
+                  type="number"
+                  min="0.8"
+                  max="1.25"
+                  step="0.02"
+                  value={dir.speaking_rate}
+                  onChange={(e) =>
+                    patchDir(l.id, { speaking_rate: +e.target.value })
+                  }
+                />
+              </Field>
+              <Field label="Cân chỉnh âm lượng (dB)">
+                <input
+                  type="number"
+                  min="-6"
+                  max="6"
+                  step="0.5"
+                  value={dir.gain_db}
+                  onChange={(e) => patchDir(l.id, { gain_db: +e.target.value })}
+                />
+              </Field>
+            </div>
+            <div className="pair">
+              <Field label="Nghỉ trước (ms)">
+                <input
+                  type="number"
+                  min="0"
+                  max="5000"
+                  step="20"
+                  value={dir.pause_before_ms}
+                  onChange={(e) =>
+                    patchDir(l.id, { pause_before_ms: +e.target.value })
+                  }
+                />
+              </Field>
+              <Field label="Nghỉ sau mục tiêu (ms)">
+                <input
+                  type="number"
+                  min="0"
+                  max="5000"
+                  step="20"
+                  value={dir.pause_after_ms ?? l.pause_ms}
+                  onChange={(e) =>
+                    patchDir(l.id, { pause_after_ms: +e.target.value })
+                  }
+                />
+              </Field>
+            </div>
+            <div className="controls">
+              <button
+                onClick={() =>
+                  d.run(() =>
+                    d.task({
+                      kind: 'voice-preview',
+                      provider,
+                      profile_id: l.speaker,
+                      line_id: l.id,
+                      direction: dir,
+                      takes: dir.takes,
+                    }),
+                  )
+                }
+              >
+                <Play />
+                Nghe thử chỉ đạo ({dir.takes} take)
+              </button>
+              <button
+                onClick={() =>
+                  d.run(() =>
+                    d.task({
+                      kind: 'media',
+                      provider,
+                      media: 'tts',
+                      segment_id: sid,
+                      line_id: l.id,
+                      force: true,
+                    }),
+                  )
+                }
+              >
+                <RotateCw />
+                Tạo lại riêng câu này
+              </button>
+            </div>
+            {existingAudio && (
+              <div>
+                <small>Bản đang dùng hiện tại:</small>
+                <audio controls src={mediaUrl(d.w, existingAudio.id)} />
+              </div>
+            )}
+            {previewTask?.result?.takes?.length ? (
+              <div>
+                {previewTask.result.takes.map((tk) => (
+                  <div key={tk.asset_id}>
+                    <small>
+                      Bản thử Take {tk.take} ({duration(tk.duration_ms)}):
+                    </small>
+                    <audio controls src={mediaUrl(d.w, tk.asset_id)} />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              previewTask?.result?.asset_id && (
+                <div>
+                  <small>Bản nghe thử mới nhất:</small>
+                  <audio
+                    controls
+                    src={mediaUrl(d.w, previewTask.result.asset_id)}
+                  />
+                </div>
+              )
+            )}
+          </details>
+        )
+      })}
+    </details>
+  )
+}
+
 function newClip(track: string, a: Asset, pos: number): Clip {
   return {
     id: uid(),

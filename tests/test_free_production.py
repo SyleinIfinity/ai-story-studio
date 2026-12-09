@@ -1,6 +1,8 @@
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from PIL import Image
@@ -8,6 +10,40 @@ from backend import agents, captions, flow, free_tts, media, native, timeline
 from backend.models import Clip, Line, Segment, Shot
 from backend.storage import Workspace, StudioError, Waiting
 from backend.tasks import Job
+
+
+def test_codex_reference_attachments_are_isolated(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    monkeypatch.setattr(native, "DATA", runs)
+    monkeypatch.setattr(agents, "inspect_agent", lambda provider: {"ready": True})
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    originals = []
+    for color in ("red", "blue"):
+        source = tmp_path / f"{color}.png"
+        Image.new("RGB", (12, 8), color).save(source)
+        originals.append(source)
+    thread = str(uuid4())
+
+    def process(args, *, cwd, stdin, line, **options):
+        paths = [Path(args[i + 1]) for i, item in enumerate(args) if item == "--image"]
+        assert len(paths) == len(originals)
+        for isolated, original in zip(paths, originals):
+            assert isolated.parent == Path(cwd)
+            assert isolated.read_bytes() == original.read_bytes()
+        assert "num_last_images_to_include" in stdin
+        line(json.dumps({"type": "thread.started", "thread_id": thread}))
+        directory = tmp_path / "codex" / "generated_images" / thread
+        directory.mkdir(parents=True)
+        Image.new("RGB", (16, 9), "green").save(directory / "result.png")
+        return 0
+
+    job = SimpleNamespace(process=process, update=lambda *args: None)
+    output = tmp_path / "result.png"
+    result = native.image(job, output, "A lamp.", originals)
+    assert result["thread_id"] == thread and result["width"] == 16
+    assert output.is_file() and all(source.is_file() for source in originals)
+    assert not list(runs.iterdir())
 
 
 @pytest.fixture
@@ -484,6 +520,30 @@ def test_agy_imports_only_generated_original(scene, tmp_path, monkeypatch):
         and path.read_bytes() == (directory / "generated.jpg").read_bytes()
     )
     assert meta["thread_id"] == directory.name
+    assert any(directory.name in event for event in job.data["events"])
+
+
+def test_agy_submits_only_three_distinct_references(scene, tmp_path, monkeypatch):
+    w, cid = scene
+    refs = []
+    for i in range(4):
+        path = tmp_path / f"reference-{i}.png"
+        Image.new("RGB", (32, 24), (50 * i, 0, 0)).save(path)
+        refs.append(media.register(w, path, "characters", str(i), "import"))
+    w.mutate(lambda p, c: c.assets.extend(refs))
+
+    def image(job, dest, prompt, paths):
+        assert paths == [w.asset_path(a) for a in refs[:3]]
+        Image.new("RGB", (64, 32), "white").save(dest)
+        return dest, {}
+
+    monkeypatch.setattr(native, "check_agy_quota", lambda: None)
+    monkeypatch.setattr(native, "agy_image", image)
+    media.generate(Job(w, "media", {}), {
+        "media": "image", "chapter_id": cid, "provider": "agy", "shot_id": "desk",
+        "reference_ids": [refs[0].id, *[a.id for a in refs]],
+    })
+    assert w.load()[1].assets[-1].parameters["references"] == [a.id for a in refs[:3]]
 
 
 def test_local_decoder_passes_mono_samples_to_whisper(tmp_path):

@@ -101,17 +101,25 @@ def image(job, path, prompt, refs):
             errors.append(str(data)[:400])
 
     args = agents.codex_args(True)
-    for ref in refs:
-        args += ["--image", str(ref)]
+    instruction = "Use the native image generation tool once. No other tools. Return the image."
     with tempfile.TemporaryDirectory(dir=DATA) as cwd:
+        for index, ref in enumerate(refs):
+            local = Path(cwd) / f"reference-{index + 1}{ref.suffix}"
+            shutil.copyfile(ref, local)
+            args += ["--image", str(local)]
+        if refs:
+            instruction += (
+                f" Use the {len(refs)} images attached to this turn as visual references."
+                " Use num_last_images_to_include for the attached conversation images."
+                " Do not pass filesystem paths to the image tool."
+            )
         rc = job.process(
             args + ["-"],
             cwd=cwd,
             env=agents.cli_env(),
             line=event,
-            limit=240,
-            stdin="Use the native image generation tool once. No other tools. Return the image.\n"
-            + prompt,
+            limit=600,
+            stdin=instruction + "\n" + prompt,
         )
     if rc or not thread:
         raise Waiting(agents.classify_error(" ".join(errors)))
@@ -165,8 +173,9 @@ def agy_image(job, cache, prompt, refs):
             ident = str(UUID(value))
         except (ValueError, TypeError, AttributeError):
             return
-        if ident not in existing:
+        if ident not in existing and ident not in conversations:
             conversations.add(ident)
+            job.update(f"Phiên tạo hình Antigravity: {ident}", event=True)
 
     def event(line):
         nonlocal response, finished
@@ -219,12 +228,12 @@ def agy_image(job, cache, prompt, refs):
                 "--output-format",
                 "stream-json",
                 "--print-timeout",
-                "150s",
+                "420s",
             ],
             cwd=folder,
             env=agents.cli_env(),
             line=event,
-            limit=165,
+            limit=450,
         )
     reference_hashes = {filehash(ref) for ref in refs}
     files = []

@@ -29,6 +29,7 @@ from .models import (
     Proposal,
     Provider,
     Role,
+    VoiceDirection,
     uid,
 )
 from .storage import (
@@ -279,6 +280,9 @@ def settings(body: Options):
 
 
 def choose(kind):
+    initial = prefs().get("workspace_parent") if kind == "folder" else None
+    if not (isinstance(initial, str) and Path(initial).is_absolute() and Path(initial).is_dir()):
+        initial = None
     title = {
         "folder": "Chọn thư mục dự án",
         "media": "Chọn tệp đa phương tiện",
@@ -288,6 +292,8 @@ def choose(kind):
         args = ["zenity", "--file-selection", "--title", title]
         if kind == "folder":
             args.append("--directory")
+            if initial:
+                args.extend(["--filename", os.path.join(initial, "")])
         proc = subprocess.run(args, capture_output=True, text=True)
         if proc.returncode == 1:
             return ""
@@ -305,7 +311,7 @@ def choose(kind):
                 filedialog.askdirectory
                 if kind == "folder"
                 else filedialog.askopenfilename
-            )(parent=root, title=title)
+            )(parent=root, title=title, **({"initialdir": initial} if initial else {}))
         finally:
             root.destroy()
     except Exception:
@@ -718,6 +724,13 @@ def caps():
     return media.capabilities()
 
 
+@app.get("/api/voice-direction/capabilities")
+def voice_direction_caps():
+    from . import voice_direction
+
+    return voice_direction.provider_capabilities()
+
+
 class SessionRequest(Model):
     role: Role
     provider: Provider
@@ -751,6 +764,8 @@ class TaskRequest(Model):
     profile_id: str = ""
     reference_ids: list[Id] = []
     prompt: str = Field("", max_length=10000)
+    direction: VoiceDirection | None = None
+    takes: int = Field(1, ge=1, le=5)
     retry_of: str = ""
     approved: bool = False
     force: bool = False

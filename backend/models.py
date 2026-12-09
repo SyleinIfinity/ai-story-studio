@@ -109,6 +109,55 @@ class Memory(Model):
     entries: dict[str, str] = {}
 
 
+CueChoice = Literal["", "cười", "thở dài", "hắng giọng"]
+TimbreChoice = Literal["", "dark_presence", "intimate"]
+
+
+class PhraseDirection(Model):
+    text: str = Field(min_length=1, max_length=2000)
+    emotion: str = Field("", max_length=120)
+    intensity: float = Field(0.5, ge=0.0, le=1.0)
+    narrative_purpose: str = Field("", max_length=300)
+    emphasis: list[str] = Field(default_factory=list, max_length=16)
+    delivery: str = Field("", max_length=400)
+    cue: CueChoice = ""
+    cue_isolated: bool = False
+    speaking_rate: float = Field(1.0, ge=0.80, le=1.25)
+    pause_before_ms: int = Field(0, ge=0, le=10000)
+    pause_after_ms: int = Field(220, ge=0, le=10000)
+    gain_db: float = Field(0.0, ge=-6.0, le=6.0)
+    temperature: float | None = Field(None, ge=0.1, le=1.5)
+    top_p: float | None = Field(None, ge=0.1, le=1.0)
+    top_k: int | None = Field(None, ge=1, le=200)
+    repetition_penalty: float | None = Field(None, ge=1.0, le=2.0)
+    seed: int | None = Field(None, ge=0, le=2_147_483_647)
+    timbre: TimbreChoice = ""
+
+
+class VoiceDirection(Model):
+    emotion: str = Field("", max_length=120)
+    intensity: float = Field(0.5, ge=0.0, le=1.0)
+    narrative_purpose: str = Field("", max_length=300)
+    delivery: str = Field("", max_length=500)
+    emphasis: list[str] = Field(default_factory=list, max_length=16)
+    cue: CueChoice = ""
+    cue_isolated: bool = False
+    speaking_rate: float = Field(1.0, ge=0.80, le=1.25)
+    pause_before_ms: int = Field(0, ge=0, le=10000)
+    pause_after_ms: int | None = Field(None, ge=0, le=10000)
+    gain_db: float = Field(0.0, ge=-6.0, le=6.0)
+    voice_reference: str = Field("", max_length=120)
+    phoneme_overrides: dict[str, str] = Field(default_factory=dict)
+    takes: int = Field(1, ge=1, le=5)
+    selected_take: int | None = Field(None, ge=1, le=5)
+    temperature: float | None = Field(None, ge=0.1, le=1.5)
+    top_p: float | None = Field(None, ge=0.1, le=1.0)
+    top_k: int | None = Field(None, ge=1, le=200)
+    repetition_penalty: float | None = Field(None, ge=1.0, le=2.0)
+    timbre: TimbreChoice = ""
+    phrases: list[PhraseDirection] = Field(default_factory=list, max_length=32)
+
+
 class Line(Model):
     id: Id = Field(default_factory=uid)
     kind: Literal["narration", "dialogue"] = "narration"
@@ -116,6 +165,7 @@ class Line(Model):
     text: str = Field(min_length=1)
     emotion: str = ""
     pause_ms: int = Field(250, ge=0, le=60000)
+    direction: VoiceDirection | None = None
 
 
 class Beat(Model):

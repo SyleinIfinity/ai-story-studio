@@ -35,8 +35,14 @@ def main():
         req = json.loads(line)
         if req["voice"] not in voices:
             raise ValueError("Unknown preset")
+        if req.get("seed") is not None:
+            np.random.seed(int(req["seed"]) % (2**31 - 1))
+        infer_kwargs = {}
+        for k in ("temperature", "top_k", "top_p", "repetition_penalty", "max_chars", "phoneme_dict"):
+            if req.get(k) is not None:
+                infer_kwargs[k] = req[k]
         start = time.perf_counter()
-        wave = engine.infer(text=req["text"], voice=req["voice"])
+        wave = engine.infer(text=req["text"], voice=req["voice"], **infer_kwargs)
         if (
             not wave.size
             or not np.isfinite(wave).all()

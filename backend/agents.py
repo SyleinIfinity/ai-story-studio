@@ -63,7 +63,10 @@ AGY_SETTINGS = {
 
 def agy_quota():
     result = subprocess.run(
-        ["agy", "usage", "--json"], capture_output=True, timeout=15, env=cli_env()
+        ["agy", "--settings", json.dumps(AGY_SETTINGS), "usage", "--json"],
+        capture_output=True,
+        timeout=45,
+        env=cli_env(),
     )
     if result.returncode:
         return []

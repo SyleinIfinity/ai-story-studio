@@ -102,7 +102,7 @@ class Worker:
         finally:
             timer.cancel()
 
-    def speak(self, path, text, voice):
+    def speak(self, path, text, voice, **options):
         if not self.info:
             raise Waiting("Chưa cài đủ VieNeu v3 Turbo và mô hình cục bộ.")
         if voice not in self.info["voices"]:
@@ -132,10 +132,12 @@ class Worker:
             self.job.proc = self.proc
             self.job.check()
             self.startup_s = self.receive()["startup_s"]
+        payload = dict(text=text, voice=voice, path=str(path))
+        for k in ("temperature", "top_k", "top_p", "repetition_penalty", "max_chars", "phoneme_dict", "seed"):
+            if options.get(k) is not None:
+                payload[k] = options[k]
         try:
-            self.proc.stdin.write(
-                json.dumps(dict(text=text, voice=voice, path=str(path))) + "\n"
-            )
+            self.proc.stdin.write(json.dumps(payload) + "\n")
             self.proc.stdin.flush()
         except (BrokenPipeError, OSError):
             self.job.check()
@@ -147,4 +149,5 @@ class Worker:
             "precision": "fp32",
             "compute": "cpu/fp32",
             "sdk": self.info["version"],
+            **({k: payload[k] for k in ("temperature", "top_k", "top_p", "repetition_penalty", "seed") if k in payload}),
         }
