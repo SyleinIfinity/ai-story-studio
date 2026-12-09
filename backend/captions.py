@@ -220,16 +220,9 @@ def align(job, req):
         raise Waiting("Chờ cấu hình Faster-Whisper và thư mục mô hình cục bộ.")
     ch = c.chapters[req["chapter_id"]]
     lines = {l.id: l for s in ch.segments for l in s.lines}
-    asset = next(
-        (
-            a
-            for a in reversed(c.assets)
-            if a.chapter_id == req["chapter_id"]
-            and a.line_id == req["line_id"]
-            and a.kind == "audio"
-        ),
-        None,
-    )
+    from .media import selected_speech
+
+    asset = selected_speech(c).get((req["chapter_id"], req["line_id"]))
     if not asset or asset.line_id not in lines:
         raise StudioError("Hãy chọn một lời đọc có tệp âm thanh.")
     original = lines[asset.line_id].text

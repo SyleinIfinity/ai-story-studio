@@ -166,7 +166,8 @@ def register(w, file, category, title, source, license="", existing=(), **kwargs
                 )
             dest = w.path(rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(file, dest)
+            if Path(file).resolve() != dest.resolve():
+                shutil.copyfile(file, dest)
     return Asset(
         id=ident,
         title=title,
@@ -190,6 +191,9 @@ def dependencies(c):
         )
     for cid, ch in c.chapters.items():
         timeline_data = ch.timeline.model_dump()
+        timeline_data["clips"] = [
+            clip for clip in timeline_data["clips"] if clip.get("enabled", True)
+        ]
         for clip in timeline_data["clips"]:
             for k in ("cue_line_id", "cue_offset_ms", "manual_timing"):
                 if not clip[k]:
@@ -240,12 +244,21 @@ def dependencies(c):
     return values
 
 
+def available(asset):
+    return asset.parameters.get("lifecycle_status") not in ("candidate", "rejected", "superseded")
+
+
+def selected_speech(content):
+    return {(a.chapter_id, a.line_id): a for a in content.assets
+            if a.line_id and a.kind == "audio" and available(a)}
+
+
 def timing_hash(c, cid):
     ch = c.chapters[cid]
     latest = {
         a.line_id: (a.id, a.duration_ms)
-        for a in c.assets
-        if a.line_id and a.chapter_id == cid
+        for a in selected_speech(c).values()
+        if a.chapter_id == cid
     }
     return fingerprint(
         [
@@ -594,6 +607,22 @@ def selected(p, c, req):
             yield cid, s
 
 
+def is_batch(p, c, req):
+    if req.get("shot_id") or req.get("profile_id") or req.get("line_id"):
+        return False
+    count = 0
+    for cid, segment in selected(p, c, req):
+        if req["media"] == "tts":
+            count += len(segment.lines)
+        elif req.get("category") == "illustrations":
+            count += max(1, sum(sh.segment_id == segment.id for sh in c.chapters[cid].storyboard))
+        else:
+            count += 1
+        if count > 1:
+            return True
+    return False
+
+
 def shot_prompt(content, chapter, segment, shot):
     if shot.prompt and not (shot.beat_id or shot.line_id):
         return shot.prompt
@@ -627,6 +656,32 @@ def generate(job, req):
 
 
 def _generate(job, req, worker=None):
+    made = []
+    changed_paths = set()
+    complete = False
+    try:
+        _generate_assets(job, req, worker, made, changed_paths)
+        job.check()
+        complete = True
+        return {"assets": made}
+    finally:
+        if made:
+            mode = req["media"]
+            summary = f"tao {len(made)} tai nguyen {mode} ({req['provider']})"
+            if not complete:
+                job.data["partial_assets"] = list(made)
+            try:
+                job.w.checkpoint("audio" if mode == "tts" else "visual",
+                                 summary if complete else f"partial: {summary}",
+                                 paths=sorted(changed_paths))
+            except Exception as error:
+                if complete:
+                    raise
+                # Preserve the original cancellation/quota/failure status.
+                job.data["checkpoint_error"] = str(error)
+
+
+def _generate_assets(job, req, worker, made, changed_paths):
     w = job.w
     p, c, _ = w.load()
     mode = req["media"]
@@ -675,8 +730,7 @@ def _generate(job, req, worker=None):
         work = work[:1]
     if not work:
         raise StudioError("Không tìm thấy phân đoạn của cảnh quay.")
-    made = []
-    assets = c.assets[:]
+    assets = [a for a in c.assets if available(a)]
     units = []
     for cid, s, l in work:
         planned = (
@@ -976,7 +1030,8 @@ def _generate(job, req, worker=None):
                         ),
                     )
                     a.parameters["supersedes"] = old.id if old else ""
-                    w.mutate(lambda p, c: c.assets.append(a))
+                    w.mutate(lambda p, c: c.assets.append(a), changed_paths=changed_paths)
+                    changed_paths.add(a.path)
                     assets.append(a)
                     made.append(a.id)
                     continue
@@ -1039,7 +1094,7 @@ def _generate(job, req, worker=None):
                 else:
                     native.check_quota(native.subscription_limits())
                 job.check()
-                w.mutate(reserve)
+                w.mutate(reserve, changed_paths=changed_paths)
                 paths = [w.asset_path(a) for a in refs]
                 if provider == "agy":
                     cache, metadata = native.agy_image(job, cache, prompt, paths)
@@ -1118,20 +1173,16 @@ def _generate(job, req, worker=None):
                         ):
                             other_shot.asset_id = a.id
 
-            w.mutate(attach)
+            w.mutate(attach, changed_paths=changed_paths)
+            changed_paths.add(a.path)
             assets.append(a)
             made.append(a.id)
         finally:
             cache.unlink(missing_ok=True)
-    if made:
-        w.checkpoint(
-            "audio" if mode == "tts" else "visual",
-            f"tao {len(made)} tai nguyen {mode} ({provider})",
-        )
-    return {"assets": made}
 
 
 def obsolete(c):
     used = {cl.asset_id for ch in c.chapters.values() for cl in ch.timeline.clips}
     used.update(sh.asset_id for ch in c.chapters.values() for sh in ch.storyboard)
-    return {a.parameters.get("supersedes") for a in c.assets} - used
+    return ({a.parameters.get("supersedes") for a in c.assets if available(a)}
+            | {a.id for a in c.assets if not available(a)}) - used

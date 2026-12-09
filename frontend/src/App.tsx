@@ -920,6 +920,8 @@ export default function App() {
             notify={notify}
             flushSave={save}
             onWorkspaceReload={(ws) => enter(ws, mod)}
+            home={home}
+            workspace={w}
           />
         </Modal>
       )}

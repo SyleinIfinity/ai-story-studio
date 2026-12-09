@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ CANONICAL_DIRS = (
     ".studio",
 )
 
+EDIT_SESSION_REL = ".studio/edit-session.json"
 QUOTA_LEDGER_REL = ".studio/quota-ledger.json"
 PRODUCTION_REQUESTS_REL = "editing/production-requests.json"
 
@@ -68,6 +70,7 @@ WORKSPACE_GITIGNORE = """# AI Story Studio — Workspace .gitignore (Local Git, 
 .studio/tmp/
 .studio/*.lock
 .studio/pending.json
+.studio/edit-session.json
 .studio/quota-ledger.json
 .studio/status.json
 .studio/agent-sessions.json
@@ -124,18 +127,20 @@ Workspace này là một dự án độc lập của **AI Story Studio** và s�
 - Không tạo thư mục nhân bản theo phiên bản (`v2/`, `v2.1/`), không tạo workspace lồng trong `review/`, không lưu bản sao script ứng dụng trong `production/`.
 - Tài nguyên media mới đặt tên theo quy ước: `noi-dung-HHhMM-DD-MM-YYYY.ext` (tiếng Việt không dấu, chữ thường, gạch nối, múi giờ `Asia/Ho_Chi_Minh`). Tệp cấu hình hiện hành (`project.json`, `story/manuscript.md`, `editing/timeline.json`, ...) giữ đường dẫn ổn định.
 
-## 3. Bộ 4 sản phẩm đầu ra bắt buộc (`output/`)
-Mỗi bản phát hành hoàn chỉnh phải có đủ 4 tệp dùng chung tên và thời điểm xuất trong `output/`:
-1. `<ten-phim>-HHhMM-DD-MM-YYYY.wav` (âm thanh master lossless)
-2. `<ten-phim>-HHhMM-DD-MM-YYYY.srt` (phụ đề tiếng Việt UTF-8 đồng bộ)
-3. `<ten-phim>-HHhMM-DD-MM-YYYY.mp4` (video thành phẩm)
-4. `<ten-phim>-HHhMM-DD-MM-YYYY.kdenlive` (dự án Kdenlive đa rãnh chỉnh sửa được, tham chiếu tương đối tới tài nguyên trong workspace)
+## 3. Bộ 4 sản phẩm đầu ra bắt buộc (`output/`) & Theo dõi độ mới
+- Thư mục `output/` chỉ giữ **một bộ sản phẩm đầu ra hiện hành hoàn chỉnh** (các bản cũ bị thay thế được dọn sạch sau khi xác nhận đã lưu trong lịch sử Git):
+  1. `<ten-phim>-HHhMM-DD-MM-YYYY.wav` (âm thanh master lossless khớp thời lượng)
+  2. `<ten-phim>-HHhMM-DD-MM-YYYY.srt` (phụ đề tiếng Việt UTF-8 đồng bộ)
+  3. `<ten-phim>-HHhMM-DD-MM-YYYY.mp4` (video thành phẩm)
+  4. `<ten-phim>-HHhMM-DD-MM-YYYY.kdenlive` (dự án Kdenlive đa rãnh chỉnh sửa được, kèm tệp phụ đề gốc `.kdenlive{{<uuid>}}.ass` đầy đủ lời thoại và tham chiếu tương đối)
+- Luôn tách biệt 3 trạng thái: **Toàn vẹn** (`VALID`/`MISSING`/`MODIFIED`/`INVALID`), **Độ mới phụ thuộc** (`CURRENT`/`STALE`/`UNKNOWN`), và **Nghiệm thu QA** (`APPROVED`/`REOPENED`). Bảo vệ mọi chỉnh sửa ngoài ứng dụng (trong Kdenlive) bằng checkpoint Git tự động trước khi xuất đè.
+- Không tự xóa lịch sử Git để thu nhỏ `.git/`; dung lượng kho Git cục bộ được chấp nhận.
 
 ## 4. Phân công Agent & Chính sách miễn phí
-- **Antigravity (`provider="agy"`):** tác nhân sáng tạo chính (kịch bản, thoại, nhân vật, đạo diễn hình ảnh, tạo ảnh, chỉ đạo diễn xuất giọng).
-- **Codex (`codex exec -s read-only`):** rà soát độc lập, kiểm tra kiến trúc/kỹ thuật và QA; không dùng để sinh hàng loạt media.
+- **Antigravity (`provider="agy"`):** điều phối chính và tác nhân sáng tạo chính (kịch bản, thoại, nhân vật, đạo diễn hình ảnh, tạo ảnh, chỉ đạo diễn xuất giọng).
+- **Codex (`codex exec`):** ưu tiên cho tác vụ kỹ thuật/phát triển/kiểm thử khi hạn mức gói còn thoải mái (>~10%), và rà soát độc lập (`-s read-only`); không dùng để sinh hàng loạt media sáng tạo.
 - **Công cụ cục bộ:** VieNeu-TTS, Faster-Whisper, Rhubarb Lip Sync, FFmpeg/FFprobe, Kdenlive/MLT.
-- **Chính sách miễn phí:** `useG1Credits=false`, không bật thanh toán, không mua thêm tín dụng, không vượt hạn mức.
+- **Chính sách miễn phí:** `useG1Credits=false`, không bật thanh toán, không mua thêm tín dụng, không vượt hạn mức, không bịa số liệu hạn mức.
 """
 
 
@@ -187,6 +192,7 @@ def _git_env() -> dict[str, str]:
     for k in (
         "GIT_DIR",
         "GIT_WORK_TREE",
+        "GIT_CEILING_DIRECTORIES",
         "GIT_INDEX_FILE",
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -195,8 +201,14 @@ def _git_env() -> dict[str, str]:
         "GIT_CONFIG_SYSTEM",
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
     ):
         env.pop(k, None)
+    env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "1"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["LC_ALL"] = "C"
     return env
@@ -210,6 +222,7 @@ def _run_git(
     timeout: int = 120,
 ) -> subprocess.CompletedProcess[str]:
     safe_cfg = [
+        *(["--literal-pathspecs"] if args[0] != "--glob-pathspecs" else []),
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
@@ -276,30 +289,69 @@ def is_repo(root: Path | str) -> bool:
 
 def has_remotes(root: Path | str) -> list[str]:
     resolved = _safe_root(root)
-    if not is_repo(resolved):
+    if not os.path.lexists(resolved / ".git"):
         return []
-    proc = _run_git(resolved, ["remote"], check=False)
-    if proc.returncode != 0:
-        return []
+    proc = _run_git(resolved, ["remote"])
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
 def has_lfs_config(root: Path | str) -> bool:
     """Detect forbidden Git LFS usage in `.gitattributes` or `.git/lfs`."""
     resolved = _safe_root(root)
-    if (resolved / ".git/lfs").exists():
+    if os.path.lexists(resolved / ".git/lfs"):
         return True
-    ga = resolved / ".gitattributes"
-    if ga.is_file():
-        try:
-            if "filter=lfs" in ga.read_text(encoding="utf-8", errors="replace"):
+
+    def onerror(error):
+        raise StudioError(f"Không thể kiểm tra Git LFS: {error}")
+
+    for directory, dirs, files in os.walk(resolved, onerror=onerror):
+        if ".git" in dirs:
+            dirs.remove(".git")
+        if ".gitattributes" in dirs or ".gitattributes" in files:
+            attributes = Path(directory) / ".gitattributes"
+            if attributes.is_symlink() or not attributes.is_file():
+                raise StudioError(f"Không thể kiểm tra Git LFS: {attributes}")
+            if b"filter=lfs" in attributes.read_bytes():
                 return True
-        except OSError:
-            pass
     return False
 
 
-def _enforce_local_only_boundary(resolved: Path) -> None:
+def _check_git_attributes(root: Path, revision: str = "") -> None:
+    # Check the index or a destination tree before Git can materialize LFS attributes.
+    args = ["--glob-pathspecs", "grep", "--threads=1", "-l", "-F"]
+    if not revision:
+        args.append("--cached")
+    args.extend(["-e", "filter=lfs"])
+    if revision:
+        args.append(revision)
+    result = _run_git(root, [*args, "--", "**/.gitattributes"], check=False)
+    if result.returncode != 1:
+        raise StudioError("Không thể xác nhận thuộc tính Git không dùng LFS.")
+
+
+def preflight(root: Path | str, *, allow_uninitialized=False, active_jobs=False) -> Path:
+    """Read-only boundary check. Call before locks, journals, staging or ref changes."""
+    resolved = _safe_root(root)
+    if active_jobs:
+        raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy.")
+    if not resolved.is_dir():
+        raise StudioError("Thư mục dự án không tồn tại.")
+    parent_repo = _run_git(resolved.parent, ["rev-parse", "--absolute-git-dir"], check=False)
+    if parent_repo.returncode == 0 or "not a git repository" not in parent_repo.stderr:
+        raise StudioError("Thư mục dự án đang nằm trong một kho Git khác.")
+    if os.path.lexists(resolved / ".git"):
+        if not is_repo(resolved):
+            raise StudioError("Workspace phải có kho Git cục bộ độc lập.")
+        _check_git_attributes(resolved)
+    elif not allow_uninitialized:
+        raise StudioError("Dự án chưa được khởi tạo Git cục bộ.")
+    else:
+        if _run_git(resolved, ["rev-parse", "--is-bare-repository"], check=False).stdout.strip() == "true":
+            raise StudioError("Workspace phải có cây làm việc Git độc lập.")
+        # Global/system remotes would be inherited immediately after initialization.
+        config = _run_git(resolved, ["config", "--get-regexp", r"^remote\."], check=False)
+        if config.returncode != 1:
+            raise StudioError("Không thể xác nhận cấu hình Git không có remote.")
     remotes = has_remotes(resolved)
     if remotes:
         raise StudioError(
@@ -307,6 +359,7 @@ def _enforce_local_only_boundary(resolved: Path) -> None:
         )
     if has_lfs_config(resolved):
         raise StudioError("Workspace không được phép sử dụng Git LFS.")
+    return resolved
 
 
 def _ensure_local_exclude(resolved: Path) -> None:
@@ -318,6 +371,7 @@ def _ensure_local_exclude(resolved: Path) -> None:
         ".studio/quota-ledger.json",
         ".studio/*.lock",
         ".studio/pending.json",
+        EDIT_SESSION_REL,
         ".studio/cache/",
     ]
     existing = exclude.read_text(encoding="utf-8", errors="replace") if exclude.is_file() else ""
@@ -326,6 +380,15 @@ def _ensure_local_exclude(resolved: Path) -> None:
     if missing:
         prefix = existing + ("\n" if existing and not existing.endswith("\n") else "")
         atomic(exclude, (prefix + "\n".join(missing) + "\n").encode("utf-8"))
+
+
+def ensure_session_ignored(root: Path) -> None:
+    """Upgrade both ignore lists in workspaces created before edit sessions existed."""
+    ignore = root / ".gitignore"
+    data = ignore.read_bytes() if ignore.exists() else b""
+    if EDIT_SESSION_REL.encode() not in data.splitlines():
+        atomic(ignore, data.rstrip(b"\n") + b"\n" + EDIT_SESSION_REL.encode() + b"\n")
+    _ensure_local_exclude(root)
 
 
 def ensure_canonical_layout(
@@ -461,18 +524,10 @@ def init_repo(
     language: str = "Tiếng Việt",
     initial_commit: bool = True,
     message: str | None = None,
+    active_jobs: bool = False,
 ) -> dict[str, Any]:
     """Initialize a standalone local Git repository for a workspace safely."""
-    resolved = _safe_root(root)
-    if not resolved.is_dir():
-        raise StudioError("Thư mục dự án không tồn tại.")
-
-    enclosing = _enclosing_git_root(resolved)
-    if enclosing is not None and enclosing != resolved:
-        raise StudioError(
-            f"Thư mục dự án đang nằm trong một kho Git khác ({enclosing}). Hãy chọn thư mục độc lập."
-        )
-
+    resolved = preflight(root, allow_uninitialized=True, active_jobs=active_jobs)
     ensure_canonical_layout(resolved, title=title, kind=kind, language=language)
     sync_quota_ledger(resolved)
 
@@ -493,9 +548,7 @@ def init_repo(
     # Preserve UTF-8 Vietnamese paths cleanly in git status/diff output.
     _run_git(resolved, ["config", "--local", "core.quotepath", "false"])
 
-    # Enforce strict local-only invariant (no remote, no LFS) BEFORE any commit/writes.
-    _enforce_local_only_boundary(resolved)
-    _ensure_local_exclude(resolved)
+    ensure_session_ignored(resolved)
 
     commit_info: dict[str, Any] = {"committed": False}
     if initial_commit:
@@ -605,6 +658,32 @@ def status(root: Path | str) -> dict[str, Any]:
     }
 
 
+def changed_production_paths(root: Path) -> set[str]:
+    """Return exact, literal paths (including new files) for restart recovery."""
+    args = ["--", "audio", "visual", "story", "editing", "production", "output", "qa"]
+    has_head = _run_git(root, ["rev-parse", "--verify", "HEAD"], check=False).returncode == 0
+    tracked = _run_git(root, ["diff", "--name-only", "--no-renames", "-z", *(["HEAD"] if has_head else []), *args])
+    new = _run_git(root, ["ls-files", "--others", "--exclude-standard", "-z", *args])
+    return set((tracked.stdout + new.stdout).split("\0")) - {""}
+
+
+def require_trackable(root: Path, path: str) -> None:
+    listed = _run_git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", path])
+    if path not in listed.stdout.split("\0"):
+        raise StudioError(f"Không thể lưu tệp vào Git: {path}")
+
+
+def file_in_history(root: Path, path: str) -> bool:
+    """Verify the current file's exact bytes at its literal path in a reachable commit."""
+    blob = _run_git(root, ["hash-object", "--no-filters", "--", path]).stdout.strip()
+    commits = _run_git(root, ["log", "--all", "--full-history", "--format=%H", "--", path])
+    for commit_id in commits.stdout.splitlines():
+        saved = _run_git(root, ["rev-parse", "--verify", f"{commit_id}:{path}"], check=False)
+        if saved.returncode == 0 and saved.stdout.strip() == blob:
+            return True
+    return False
+
+
 def _validate_commit_message(message: str) -> str:
     msg = (message or "").strip()
     if len(msg) < 4:
@@ -621,29 +700,32 @@ def commit(
     *,
     paths: list[str] | None = None,
     allow_empty: bool = False,
+    active_jobs: bool = False,
 ) -> dict[str, Any]:
     """Stage changes and create a meaningful local Git commit."""
-    resolved = _safe_root(root)
-    if not is_repo(resolved):
-        raise StudioError("Dự án chưa được khởi tạo Git cục bộ.")
-    _enforce_local_only_boundary(resolved)
-    _ensure_local_exclude(resolved)
+    resolved = preflight(root, active_jobs=active_jobs)
     msg = _validate_commit_message(message)
-    sync_quota_ledger(resolved)
-
     st = status(resolved)
     if st["conflicted"]:
         raise StudioError(
             "Không thể tạo checkpoint khi còn tệp xung đột: " + ", ".join(st["conflicted"][:5])
         )
 
+    _ensure_local_exclude(resolved)
+    sync_quota_ledger(resolved)
+
+    new_paths = []
     if paths:
-        _run_git(resolved, ["add", "--", *paths])
+        # --only snapshots these working files and preserves unrelated index entries.
+        # Git needs intent-to-add entries only for previously untracked files.
+        new_paths = _run_git(resolved, ["ls-files", "--others", "--exclude-standard", "-z", "--", *paths]).stdout.split("\0")
+        new_paths = [path for path in new_paths if path]
+        changes = _run_git(resolved, ["status", "--porcelain=v1", "--no-renames", "-z", "-uall", "--", *paths])
+        changed_files = [entry[3:] for entry in changes.stdout.split("\0") if entry]
     else:
         _run_git(resolved, ["add", "-A"])
-
-    staged_diff = _run_git(resolved, ["diff", "--cached", "--name-only"])
-    changed_files = [ln.strip() for ln in staged_diff.stdout.splitlines() if ln.strip()]
+        staged = _run_git(resolved, ["diff", "--cached", "--name-only", "-z"])
+        changed_files = [path for path in staged.stdout.split("\0") if path]
     if not changed_files and not allow_empty:
         return {
             "committed": False,
@@ -657,7 +739,16 @@ def commit(
     cmd = ["commit", "-m", msg]
     if allow_empty:
         cmd.append("--allow-empty")
-    _run_git(resolved, cmd)
+    if paths:
+        cmd.extend(["--only", "--", *changed_files])
+    if new_paths:
+        _run_git(resolved, ["add", "--intent-to-add", "--", *new_paths])
+    try:
+        _run_git(resolved, cmd)
+    except Exception:
+        if new_paths:
+            _run_git(resolved, ["rm", "--cached", "--", *new_paths])
+        raise
     after = status(resolved)
     return {
         "committed": True,
@@ -675,9 +766,10 @@ def auto_checkpoint(
     summary: str,
     *,
     paths: list[str] | None = None,
+    active_jobs: bool = False,
 ) -> dict[str, Any]:
     """Create an automatic semantic checkpoint if the workspace is a Git repo with changes."""
-    resolved = _safe_root(root)
+    resolved = preflight(root, allow_uninitialized=True, active_jobs=active_jobs)
     if not is_repo(resolved):
         return {"committed": False, "skipped": "not_a_repo"}
     cat = slugify_vn(category, max_len=24, fallback="checkpoint")
@@ -685,6 +777,64 @@ def auto_checkpoint(
     if not clean_summary:
         clean_summary = "cap nhat du an"
     return commit(resolved, f"{cat}: {clean_summary}", paths=paths)
+
+
+def record_edit_session(root: Path, changed_paths) -> dict:
+    """Build the session metadata to journal atomically with a manual save."""
+    session_path = root / EDIT_SESSION_REL
+    previous = read_json(session_path) if session_path.exists() else {}
+    paths = sorted(set(previous.get("paths", [])) | set(changed_paths))
+    areas = set()
+    for path in paths:
+        if path.endswith("/storyboard.json"):
+            areas.add("visual")
+        elif path == "project.json":
+            areas.add("story")
+        else:
+            areas.add(path.split("/", 1)[0])
+    stamp = now()
+    return {
+        "started_at": previous.get("started_at", stamp),
+        "last_edit_at": stamp,
+        "save_count": previous.get("save_count", 0) + 1,
+        "areas": sorted(areas),
+        "paths": paths,
+    }
+
+
+def edit_session_due(session: dict) -> bool:
+    elapsed = datetime.fromisoformat(now()) - datetime.fromisoformat(session["started_at"])
+    return (elapsed.total_seconds() >= int(os.getenv("STUDIO_EDIT_SESSION_SECONDS", "300"))
+            or session["save_count"] >= int(os.getenv("STUDIO_EDIT_SESSION_MAX_SAVES", "20")))
+
+
+def flush_edit_session(root: Path | str, reason: str = "idle") -> dict:
+    resolved = _safe_root(root)
+    session_path = resolved / EDIT_SESSION_REL
+    if not session_path.exists():
+        return {"committed": False}
+    preflight(resolved)
+    session = read_json(session_path)
+    areas = session["areas"]
+    category = areas[0] if len(areas) == 1 else "editing"
+    result = commit(resolved, f"{category}: luu phien chinh sua ({reason})", paths=session["paths"])
+    session_path.unlink()
+    return result
+
+
+def ensure_working_branch(root: Path | str, kind: str, topic: str, *, active_jobs=False) -> str:
+    resolved = preflight(root, active_jobs=active_jobs)
+    branch = _run_git(resolved, ["symbolic-ref", "--short", "HEAD"]).stdout.strip()
+    if branch.startswith((f"work/{kind}/", "fix/", "experiment/")):
+        return branch
+    base = suggest_branch_name(kind, topic)
+    names = set(_run_git(resolved, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).stdout.splitlines())
+    name = base
+    sequence = 2
+    while name in names:
+        name = f"{base}-{sequence:02}"
+        sequence += 1
+    return create_branch(resolved, name)["branch"]
 
 
 def history(root: Path | str, *, limit: int = 50, branch: str | None = None) -> list[dict[str, Any]]:
@@ -872,13 +1022,19 @@ def create_branch(
     auto_checkpoint_dirty: bool = True,
 ) -> dict[str, Any]:
     """Create a working branch safely, protecting dirty state and blocking on active jobs."""
-    resolved = _safe_root(root)
-    if not is_repo(resolved):
-        raise StudioError("Dự án chưa được khởi tạo Git cục bộ.")
-    if active_jobs:
-        raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy trước khi tạo hoặc chuyển nhánh.")
+    resolved = preflight(root, active_jobs=active_jobs)
 
     branch_name = _validate_branch_name(resolved, name)
+    if start_point:
+        start_point = validate_ref(resolved, start_point)
+        _check_git_attributes(resolved, start_point)
+    exists = (
+        _run_git(resolved, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"], check=False).returncode
+        == 0
+    )
+    if exists and checkout:
+        _check_git_attributes(resolved, f"refs/heads/{branch_name}")
+    flush_edit_session(resolved, "branch")
     st = status(resolved)
     if st["conflicted"]:
         raise StudioError("Không thể tạo nhánh khi đang có xung đột hợp nhất.")
@@ -888,10 +1044,6 @@ def create_branch(
         else:
             raise StudioError("Có thay đổi chưa lưu checkpoint. Hãy tạo checkpoint trước khi chuyển nhánh.")
 
-    exists = (
-        _run_git(resolved, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"], check=False).returncode
-        == 0
-    )
     if exists:
         if checkout and st["branch"] != branch_name:
             _run_git(resolved, ["checkout", branch_name])
@@ -899,7 +1051,7 @@ def create_branch(
 
     args = ["checkout", "-b", branch_name] if checkout else ["branch", branch_name]
     if start_point:
-        args.append(validate_ref(resolved, start_point))
+        args.append(start_point)
     _run_git(resolved, args)
     return {"branch": branch_name, "created": True, "status": status(resolved)}
 
@@ -912,13 +1064,18 @@ def switch_branch(
     auto_checkpoint_dirty: bool = False,
 ) -> dict[str, Any]:
     """Switch to an existing local branch safely."""
-    resolved = _safe_root(root)
-    if not is_repo(resolved):
-        raise StudioError("Dự án chưa được khởi tạo Git cục bộ.")
-    if active_jobs:
-        raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy trước khi chuyển nhánh.")
+    resolved = preflight(root, active_jobs=active_jobs)
 
     branch_name = _validate_branch_name(resolved, name)
+    exists = (
+        _run_git(resolved, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"], check=False).returncode
+        == 0
+    )
+    if not exists:
+        raise StudioError(f"Không tìm thấy nhánh: {branch_name}")
+    _check_git_attributes(resolved, f"refs/heads/{branch_name}")
+
+    flush_edit_session(resolved, "branch")
     st = status(resolved)
     if st["branch"] == branch_name:
         return {"branch": branch_name, "switched": False, "status": st}
@@ -932,14 +1089,6 @@ def switch_branch(
                 "Có thay đổi chưa tạo checkpoint. Hãy tạo checkpoint trước khi chuyển nhánh."
             )
 
-    exists = (
-        _run_git(resolved, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"], check=False).returncode
-        == 0
-    )
-    if not exists:
-        raise StudioError(f"Không tìm thấy nhánh: {branch_name}")
-
-    _enforce_local_only_boundary(resolved)
     ledger_before = sync_quota_ledger(resolved)
     _run_git(resolved, ["checkout", branch_name])
     sync_quota_ledger(resolved, ledger_before, ensure_production_file=True)
@@ -954,13 +1103,10 @@ def merge_branch(
     no_ff: bool = True,
 ) -> dict[str, Any]:
     """Merge a branch cleanly; aborts safely on conflict without silently choosing binary versions."""
-    resolved = _safe_root(root)
-    if not is_repo(resolved):
-        raise StudioError("Dự án chưa được khởi tạo Git cục bộ.")
-    if active_jobs:
-        raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy trước khi hợp nhất nhánh.")
+    resolved = preflight(root, active_jobs=active_jobs)
 
     src = _validate_branch_name(resolved, source_branch)
+    _check_git_attributes(resolved, validate_ref(resolved, src))
     st = status(resolved)
     if not st["clean"]:
         raise StudioError("Hãy tạo checkpoint cho thay đổi hiện tại trước khi hợp nhất nhánh.")
@@ -1020,10 +1166,9 @@ def create_tag(
     *,
     message: str = "",
     ref: str = "HEAD",
+    active_jobs: bool = False,
 ) -> dict[str, Any]:
-    resolved = _safe_root(root)
-    if not is_repo(resolved):
-        raise StudioError("Dự án chưa được khởi tạo Git cục bộ.")
+    resolved = preflight(root, active_jobs=active_jobs)
     clean = (name or "").strip()
     if not clean or clean.startswith("-") or " " in clean:
         raise StudioError("Tên mốc (tag) không hợp lệ.")
@@ -1059,11 +1204,7 @@ def restore_revision(
     - Protects dirty pending work with an automatic checkpoint before restoring.
     - Preserves `.studio/quota-ledger.json` monotonically so quota counters NEVER decrease.
     """
-    resolved = _safe_root(root)
-    if not is_repo(resolved):
-        raise StudioError("Dự án chưa được khởi tạo Git cục bộ.")
-    if active_jobs:
-        raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy trước khi khôi phục phiên bản.")
+    resolved = preflight(root, active_jobs=active_jobs)
 
     # Guard disk space (>= 50 MB free)
     free_bytes = shutil.disk_usage(resolved).free
@@ -1071,6 +1212,8 @@ def restore_revision(
         raise StudioError("Dung lượng ổ đĩa trống dưới 50 MB. Hãy giải phóng bộ nhớ trước khi khôi phục.")
 
     target_sha = validate_ref(resolved, ref)
+    _check_git_attributes(resolved, target_sha)
+    flush_edit_session(resolved, "restore/revert")
     st = status(resolved)
     if st["conflicted"]:
         raise StudioError("Không thể khôi phục khi đang có tệp xung đột.")
@@ -1122,13 +1265,13 @@ def revert_commit(
     active_jobs: bool = False,
 ) -> dict[str, Any]:
     """Safely revert a specific commit via `git revert --no-edit` without rewriting history."""
-    resolved = _safe_root(root)
-    if not is_repo(resolved):
-        raise StudioError("Dự án chưa được khởi tạo Git cục bộ.")
-    if active_jobs:
-        raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy trước khi hoàn tác commit.")
+    resolved = preflight(root, active_jobs=active_jobs)
 
     target_sha = validate_ref(resolved, ref)
+    parents = _run_git(resolved, ["show", "-s", "--format=%P", target_sha]).stdout.split()
+    for parent in parents:
+        _check_git_attributes(resolved, parent)
+    flush_edit_session(resolved, "restore/revert")
     st = status(resolved)
     if not st["clean"]:
         raise StudioError("Hãy tạo checkpoint cho thay đổi hiện tại trước khi hoàn tác commit.")

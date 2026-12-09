@@ -13,10 +13,13 @@ import {
 } from 'lucide-react'
 import {
   api,
+  providers,
   stamp,
   type GitDiff,
   type GitOverview,
+  type Home,
   type OutputBundleStatus,
+  type RegenerationPlan,
   type Workspace,
 } from './types'
 
@@ -29,11 +32,17 @@ function formatBytes(bytes: number) {
 
 export function OutputBundleCard({
   bundle,
+  freshness,
+  chapterId,
   onRefresh,
 }: {
   bundle?: OutputBundleStatus | null
+  freshness?: RegenerationPlan | null
+  chapterId?: string
   onRefresh?: () => void
 }) {
+  const [approving, setApproving] = useState(false)
+  const [qaError, setQaError] = useState('')
   if (!bundle) return null
   const labels: Record<'wav' | 'srt' | 'mp4' | 'kdenlive', string> = {
     wav: 'Âm thanh master (.wav)',
@@ -41,6 +50,36 @@ export function OutputBundleCard({
     mp4: 'Video thành phẩm (.mp4)',
     kdenlive: 'Dự án chỉnh sửa (.kdenlive)',
   }
+  const integrity = bundle.integrity || (bundle.valid ? 'VALID' : bundle.exists ? 'INVALID' : 'MISSING')
+  const freshState = bundle.freshness || freshness?.bundle_freshness?.freshness || 'UNKNOWN'
+  const reasons = bundle.freshness_reasons?.length
+    ? bundle.freshness_reasons
+    : freshness?.bundle_freshness?.reasons || []
+  const qaGates = bundle.qa_approvals?.length
+    ? bundle.qa_approvals
+    : freshness?.qa_approvals || []
+  const approveQa = async () => {
+    if (!chapterId || approving) return
+    setApproving(true)
+    setQaError('')
+    try {
+      await api('work/qa/approve', {
+        gate_id: 'final-bundle',
+        chapter_id: chapterId,
+        scope: 'bundle',
+        notes: 'Xác nhận QA bộ 4 tệp đầu ra',
+      })
+      onRefresh?.()
+    } catch (e: any) {
+      setQaError(e?.message || 'Không thể ghi nhận duyệt QA.')
+    } finally {
+      setApproving(false)
+    }
+  }
+  const integrityColor =
+    integrity === 'VALID' ? '#22c55e' : integrity === 'MODIFIED' ? '#f59e0b' : '#f87171'
+  const freshColor =
+    freshState === 'CURRENT' ? '#22c55e' : freshState === 'STALE' ? '#f59e0b' : '#94a3b8'
   return (
     <div
       style={{
@@ -55,6 +94,7 @@ export function OutputBundleCard({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
+          flexWrap: 'wrap',
           gap: 8,
           marginBottom: 8,
         }}
@@ -63,16 +103,14 @@ export function OutputBundleCard({
           <PackageCheck size={15} />
           Bộ 4 sản phẩm đầu ra
         </strong>
-        <span style={{ fontSize: 12 }}>
-          {bundle.valid ? (
-            <span style={{ color: '#22c55e', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <CheckCircle2 size={13} /> Hợp lệ (4/4)
-            </span>
-          ) : (
-            <span style={{ color: '#f59e0b', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <AlertCircle size={13} /> {bundle.exists ? 'Cần kiểm tra' : 'Chưa xuất'}
-            </span>
-          )}
+        <span style={{ fontSize: 12, display: 'inline-flex', gap: 10, flexWrap: 'wrap' }}>
+          <span style={{ color: integrityColor, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            {integrity === 'VALID' ? <CheckCircle2 size={13} /> : <AlertCircle size={13} />}
+            Toàn vẹn: {integrity}
+          </span>
+          <span style={{ color: freshColor, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            Độ mới: {freshState}
+          </span>
         </span>
       </div>
       {bundle.stem && (
@@ -120,6 +158,64 @@ export function OutputBundleCard({
           <code>{bundle.kdenlive_validation.verification_mode}</code> ·{' '}
           {bundle.kdenlive_validation.track_count ?? 0} rãnh ·{' '}
           {bundle.kdenlive_validation.editable_clip_count ?? 0} clip chỉnh sửa
+          {typeof bundle.kdenlive_validation.subtitle_cue_count === 'number'
+            ? ` · ${bundle.kdenlive_validation.subtitle_cue_count} dòng phụ đề chỉnh sửa`
+            : ''}
+        </div>
+      )}
+      {bundle.externally_modified_files && bundle.externally_modified_files.length > 0 && (
+        <div
+          style={{
+            color: '#f59e0b',
+            fontSize: 12,
+            marginTop: 6,
+            padding: 6,
+            borderRadius: 6,
+            background: 'rgba(245, 158, 11, 0.12)',
+          }}
+        >
+          Phát hiện chỉnh sửa ngoài ứng dụng: {bundle.externally_modified_files.join(', ')}. Xuất mới sẽ bảo vệ bản này bằng checkpoint Git.
+        </div>
+      )}
+      {reasons.length > 0 && (
+        <div style={{ fontSize: 12, marginTop: 6, color: '#fbbf24' }}>
+          <strong>Cần tái tạo một phần ({reasons.length} phụ thuộc thay đổi):</strong>
+          <ul style={{ margin: '4px 0 0 16px' }}>
+            {reasons.slice(0, 5).map((r, i) => (
+              <li key={r.dependency + i}>
+                <code>{r.dependency}</code>: {r.reason} → {r.recommended_action}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {freshness && freshness.steps && freshness.steps.length > 0 && (
+        <div style={{ fontSize: 12, marginTop: 6, opacity: 0.9 }}>
+          <strong>Kế hoạch tái tạo tăng dần</strong> (tái sử dụng {freshness.reusable_assets_count} tài nguyên):
+          <ul style={{ margin: '4px 0 0 16px' }}>
+            {freshness.steps.map((s) => (
+              <li key={s.order + s.stage}>
+                {s.order}. [{s.stage}] {s.action} ({s.targets.length} mục
+                {s.consumes_quota ? ' · tốn hạn mức AI' : ' · xử lý cục bộ'})
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {qaGates.length > 0 && (
+        <div style={{ fontSize: 12, marginTop: 6, opacity: 0.9 }}>
+          <strong>Trạng thái QA:</strong>{' '}
+          {qaGates.map((g) => (
+            <span
+              key={g.gate_id}
+              style={{
+                marginRight: 8,
+                color: g.effective_status === 'APPROVED' ? '#22c55e' : '#f59e0b',
+              }}
+            >
+              {g.gate_id}: {g.effective_status}
+            </span>
+          ))}
         </div>
       )}
       {bundle.errors && bundle.errors.length > 0 && (
@@ -127,13 +223,23 @@ export function OutputBundleCard({
           {bundle.errors.join(' · ')}
         </div>
       )}
-      {onRefresh && (
-        <div style={{ marginTop: 8 }}>
+      {qaError && (
+        <div style={{ color: '#f87171', fontSize: 12, marginTop: 6 }}>
+          {qaError}
+        </div>
+      )}
+      <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        {onRefresh && (
           <button type="button" onClick={onRefresh}>
             Kiểm tra lại bộ đầu ra
           </button>
-        </div>
-      )}
+        )}
+        {bundle.valid && integrity === 'VALID' && freshState === 'CURRENT' && chapterId && (
+          <button type="button" disabled={approving} onClick={approveQa}>
+            {approving ? 'Đang ghi nhận QA...' : 'Ghi nhận duyệt QA'}
+          </button>
+        )}
+      </div>
     </div>
   )
 }
@@ -143,11 +249,15 @@ export function HistoryPanel({
   notify,
   flushSave,
   onWorkspaceReload,
+  home,
+  workspace,
 }: {
   run: (fn: () => Promise<unknown>) => void
   notify: (msg: string, bad?: boolean) => void
   flushSave: () => Promise<Workspace | null>
   onWorkspaceReload: (ws: Workspace) => void
+  home?: Home | null
+  workspace?: Workspace | null
 }) {
   const [data, setData] = useState<GitOverview | null>(null)
   const [msg, setMsg] = useState('')
@@ -321,7 +431,62 @@ export function HistoryPanel({
           <Save size={14} />
           Tạo checkpoint
         </button>
+        <button
+          disabled={data.active_jobs}
+          onClick={() =>
+            run(async () => {
+              await flushSave()
+              const res = await api<{
+                result: { committed: boolean; short_commit?: string }
+                overview: GitOverview
+              }>('work/git/flush', { reason: 'manual' })
+              setData(res.overview)
+              notify(
+                res.result.committed
+                  ? 'Đã chốt phiên chỉnh sửa ' + (res.result.short_commit || '')
+                  : 'Không có phiên chỉnh sửa đang mở để chốt.',
+              )
+            })
+          }
+        >
+          Chốt phiên sửa
+        </button>
       </div>
+
+      {home && (
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 10,
+            fontSize: 12,
+            padding: 8,
+            borderRadius: 8,
+            border: '1px solid var(--line, #2a2f3a)',
+            opacity: 0.9,
+          }}
+        >
+          <span>
+            Điều phối hiện tại:{' '}
+            <strong>{providers[home.settings.provider] || home.settings.provider}</strong>
+          </span>
+          {(['codex', 'agy'] as const).map((p) => {
+            const conn = home.agents?.[p]
+            const q = conn?.quota?.length
+              ? conn.quota
+                  .map((x) => `${x.window}: ${Math.round(x.remaining * 100)}%`)
+                  .join(', ')
+              : conn?.ready
+                ? 'Sẵn sàng (chưa có số đo hạn mức)'
+                : 'Chưa kết nối'
+            return (
+              <span key={p}>
+                {providers[p]}: <code>{q}</code>
+              </span>
+            )
+          })}
+        </div>
+      )}
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
         <div
@@ -670,6 +835,10 @@ export function HistoryPanel({
 
       <OutputBundleCard
         bundle={data.output_bundle}
+        freshness={workspace?.freshness}
+        chapterId={
+          workspace?.state?.chapter_id || workspace?.project?.chapters?.[0]?.id
+        }
         onRefresh={() => run(load)}
       />
     </div>

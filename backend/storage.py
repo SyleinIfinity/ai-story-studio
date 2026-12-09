@@ -194,6 +194,7 @@ class Workspace:
             raise StudioError("Chọn một thư mục trống để tạo dự án.")
         from . import git_service
 
+        git_service.preflight(self.root, allow_uninitialized=True)
         ref = ChapterRef(title=title if kind == "OneShot" else "Chương 1")
         p = Project(title=title, kind=kind, language=language, chapters=[ref])
         c = Content(metadata=metadata or Metadata(), chapters={ref.id: Chapter()})
@@ -223,7 +224,9 @@ class Workspace:
                 f".studio/cache/{TypeAdapter(Id).validate_python(entry['id'])}"
             )
             proj = Project.model_validate(read_json(safe(stage, "project.json")))
-            allowed = {"project.json", *shared.values()}
+            from .git_service import EDIT_SESSION_REL
+
+            allowed = {"project.json", EDIT_SESSION_REL, *shared.values()}
             for ref in proj.chapters:
                 allowed.update(chapter_paths(proj, ref.id).values())
             for rel in entry["files"]:
@@ -233,14 +236,19 @@ class Workspace:
             journal.unlink()
             shutil.rmtree(stage)
 
-    def commit(self, files, snapshot=True):
+    def commit(self, files, snapshot=True, manual_edit=False):
         changed = {
             k: v
             for k, v in files.items()
             if not self.path(k).exists() or self.path(k).read_bytes() != v
         }
         if not changed:
-            return
+            return []
+        if manual_edit:
+            from . import git_service
+
+            git_service.ensure_session_ignored(self.root)
+            changed[git_service.EDIT_SESSION_REL] = encode(git_service.record_edit_session(self.root, changed))
         rev = uid()
         stage = self.path(f".studio/cache/{rev}")
         if snapshot and self.path("project.json").exists():
@@ -284,6 +292,7 @@ class Workspace:
             from . import git_service
 
             git_service.sync_quota_ledger(self.root)
+        return list(changed)
 
     def load_unlocked(self):
         self.recover()
@@ -336,7 +345,7 @@ class Workspace:
         with self.mutex, self.lock():
             return self.load_unlocked()
 
-    def mutate(self, fn, expected=None):
+    def mutate(self, fn, expected=None, *, manual_edit=False, changed_paths=None):
         with self.mutex, self.lock():
             p, c, rev = self.load_unlocked()
             if expected is not None and rev != expected:
@@ -345,7 +354,9 @@ class Workspace:
                 )
             fn(p, c)
             c = Content.model_validate(c.model_dump())
-            self.commit(docs(p, c))
+            saved = self.commit(docs(p, c), manual_edit=manual_edit)
+            if changed_paths is not None:
+                changed_paths.update(saved)
         return self.load()
 
     def asset_path(self, a):

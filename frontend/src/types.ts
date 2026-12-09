@@ -321,9 +321,64 @@ export interface DeliverableInfo {
   duration_ms?: number
   modified_after_export?: boolean
 }
+export interface FreshnessReason {
+  dependency: string
+  previous: string
+  current: string
+  affected?: string
+  reason: string
+  recommended_action: string
+  transitive_via?: string
+}
+export interface AssetFreshnessState {
+  asset_id: string
+  title: string
+  path: string
+  category: string
+  kind: string
+  freshness: 'CURRENT' | 'STALE' | 'UNKNOWN'
+  integrity: 'VALID' | 'MISSING' | 'MODIFIED' | 'INVALID'
+  approval: 'GENERATING' | 'CANDIDATE' | 'APPROVED' | 'REJECTED' | 'SUPERSEDED' | 'FAILED'
+  reasons: FreshnessReason[]
+}
+export interface QaApprovalState {
+  gate_id: string
+  chapter_id: string
+  scope: string
+  recorded_status: string
+  effective_status: 'APPROVED' | 'REOPENED' | 'HISTORICAL'
+  reviewed_at: string
+  notes: string
+  invalidation_reasons: FreshnessReason[]
+}
+export interface RegenerationPlan {
+  chapter_id: string
+  changed_inputs: string[]
+  stale_assets: AssetFreshnessState[]
+  reusable_assets_count: number
+  bundle_freshness: {
+    freshness: 'CURRENT' | 'STALE' | 'UNKNOWN'
+    reasons: FreshnessReason[]
+    changed_dependencies: string[]
+  }
+  qa_approvals: QaApprovalState[]
+  reopened_qa_count: number
+  steps: {
+    order: number
+    stage: string
+    action: string
+    targets: string[]
+    consumes_quota: boolean
+  }[]
+}
 export interface OutputBundleStatus {
   exists: boolean
   valid: boolean
+  integrity?: 'VALID' | 'MISSING' | 'MODIFIED' | 'INVALID'
+  freshness?: 'CURRENT' | 'STALE' | 'UNKNOWN'
+  freshness_reasons?: FreshnessReason[]
+  externally_modified_files?: string[]
+  qa_approvals?: QaApprovalState[]
   stem: string
   timestamp_label: string
   timestamp_iso?: string
@@ -338,6 +393,7 @@ export interface OutputBundleStatus {
     gui_verified: boolean
     track_count?: number
     editable_clip_count?: number
+    subtitle_cue_count?: number
     missing_media?: string[]
     errors?: string[]
   }
@@ -362,6 +418,7 @@ export interface Workspace {
   missing: string[]
   git?: GitStatus
   output_bundle?: OutputBundleStatus
+  freshness?: RegenerationPlan
 }
 export interface Settings {
   vieneu_device: string

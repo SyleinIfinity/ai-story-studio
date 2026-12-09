@@ -2,9 +2,11 @@ import hashlib
 import os
 import shutil
 from pathlib import Path
-from . import animator, captions, git_service, kdenlive, lipsync, naming
+from . import animator, captions, freshness, git_service, kdenlive, lipsync, naming
 
 from .media import (
+    available,
+    selected_speech,
     FORMATS,
     TRACKS,
     binary,
@@ -93,8 +95,8 @@ def build(p, c, cid, audio_only=False):
     offsets = {}
     by_line = {
         a.line_id: a
-        for a in c.assets
-        if a.chapter_id == cid and a.line_id and a.kind == "audio"
+        for a in selected_speech(c).values()
+        if a.chapter_id == cid
     }
     all_lines = [l for segment in ch.segments for l in segment.lines]
     following = {a.id: b for a, b in zip(all_lines, all_lines[1:])}
@@ -104,7 +106,7 @@ def build(p, c, cid, audio_only=False):
         images = [
             a
             for a in c.assets
-            if a.chapter_id == cid
+            if available(a) and a.chapter_id == cid
             and a.segment_id == s.id
             and a.category == "illustrations"
         ]
@@ -1222,12 +1224,14 @@ def build_output_bundle_manifest(
     cid,
     bundle,
     *,
+    chapter_ids=None,
     input_git_commit="",
     input_git_branch="",
     kd_export=None,
     kd_validation=None,
     mp4_duration_ms=0,
     wav_duration_ms=0,
+    write_manifest=True,
 ):
     deliverables = {}
     all_present = True
@@ -1246,26 +1250,53 @@ def build_output_bundle_manifest(
             row["duration_ms"] = wav_duration_ms
         deliverables[key] = row
 
-    dur_diff = abs(int(mp4_duration_ms) - int(wav_duration_ms)) if (mp4_duration_ms and wav_duration_ms) else 0
-    dur_ok = dur_diff <= 350
+    # Record sequence-bound Kdenlive native subtitle ASS sidecar if emitted alongside .kdenlive
+    sidecars = {}
+    ass_rel = (kd_export or {}).get("subtitle_track", "")
+    if not (ass_rel and ass_rel.endswith(".ass")):
+        raw_ass = (kd_export or {}).get("native_subtitle_ass", "")
+        if raw_ass:
+            try:
+                ass_rel = Path(raw_ass).resolve().relative_to(w.root.resolve()).as_posix()
+            except ValueError:
+                ass_rel = ""
+    if ass_rel and ass_rel.endswith(".ass") and w.path(ass_rel).is_file():
+        ass_fp = w.path(ass_rel)
+        sidecars["kdenlive_subtitle_ass"] = {
+            "path": ass_rel,
+            "exists": True,
+            "size_bytes": ass_fp.stat().st_size,
+            "sha256": filehash(ass_fp),
+            "cues": int((kd_export or {}).get("native_subtitle_cues", 0)),
+        }
+
+    # Strict non-zero duration consistency (never treat 0ms as consistent!)
+    has_durs = bool(mp4_duration_ms and mp4_duration_ms > 0 and wav_duration_ms and wav_duration_ms > 0)
+    dur_diff = abs(int(mp4_duration_ms) - int(wav_duration_ms)) if has_durs else -1
+    dur_ok = has_durs and (dur_diff <= 350)
     kd_ok = bool(kd_validation and kd_validation.get("valid"))
     valid = bool(all_present and dur_ok and kd_ok)
+    cids = list(chapter_ids or [cid])
+    input_fps = freshness.bundle_input_fingerprints(c, cids, root=w.root)
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "project_id": p.id,
         "title": p.title,
         "chapter_id": cid,
+        "chapter_ids": cids,
         "stem": bundle["stem"],
         "timestamp_label": bundle["timestamp_label"],
         "timestamp_iso": bundle["timestamp_iso"],
         "input_git_commit": input_git_commit,
         "input_git_branch": input_git_branch,
         "app_revision": _app_git_revision(),
+        "input_fingerprints": input_fps,
         "style_id": c.metadata.style_id,
         "animation_profile": c.metadata.animation_profile.model_dump(),
         "render_settings": c.render.model_dump(),
         "deliverables": deliverables,
+        "sidecars": sidecars,
         "duration_diff_ms": dur_diff,
         "duration_consistent": dur_ok,
         "baked_effects": (kd_export or {}).get("baked_effects", []),
@@ -1273,12 +1304,13 @@ def build_output_bundle_manifest(
         "kdenlive_validation": kd_validation or {},
         "valid": valid,
     }
-    atomic(w.path(bundle["manifest"]), encode(manifest))
+    if write_manifest:
+        atomic(w.path(bundle["manifest"]), encode(manifest))
     return manifest
 
 
-def output_bundle_status(w):
-    """Inspect the current 4-file production output bundle in output/."""
+def output_bundle_status(w, c=None, *, asset_states=None):
+    """Inspect the current 4-file output bundle separating Integrity, Freshness, and QA Approvals."""
     from .storage import read_json
 
     manifest_path = w.path("output/bundle-manifest.json")
@@ -1286,6 +1318,11 @@ def output_bundle_status(w):
         return {
             "exists": False,
             "valid": False,
+            "integrity": "MISSING",
+            "freshness": "UNKNOWN",
+            "freshness_reasons": [],
+            "externally_modified_files": [],
+            "qa_approvals": [],
             "stem": "",
             "timestamp_label": "",
             "deliverables": {
@@ -1296,12 +1333,15 @@ def output_bundle_status(w):
         }
     data = read_json(manifest_path)
     errors = []
+    missing_any = False
+    modified_files = []
     deliverables = data.get("deliverables", {})
     for key in ("wav", "srt", "mp4", "kdenlive"):
-        row = deliverables.get(key, {})
+        row = dict(deliverables.get(key, {}))
         rel = row.get("path", "")
         if not rel or not w.path(rel).is_file():
             row["exists"] = False
+            missing_any = True
             errors.append(f"Thiếu tệp đầu ra {key.upper()}: {rel or '(trống)'}")
         else:
             fp = w.path(rel)
@@ -1310,8 +1350,20 @@ def output_bundle_status(w):
             actual_sha = filehash(fp)
             if row.get("sha256") and actual_sha != row["sha256"]:
                 row["modified_after_export"] = True
-                errors.append(f"Tệp {key.upper()} đã bị thay đổi sau khi xuất.")
+                modified_files.append(rel)
+                errors.append(f"Tệp {key.upper()} đã bị thay đổi bên ngoài sau khi xuất.")
         deliverables[key] = row
+
+    for sc_key, sc_row in (data.get("sidecars") or {}).items():
+        sc_rel = sc_row.get("path", "")
+        if sc_rel and w.path(sc_rel).is_file():
+            if sc_row.get("sha256") and filehash(w.path(sc_rel)) != sc_row["sha256"]:
+                modified_files.append(sc_rel)
+                errors.append(f"Tệp phụ trợ {sc_key} đã bị chỉnh sửa bên ngoài.")
+        elif sc_rel:
+            missing_any = True
+            errors.append(f"Thiếu tệp phụ trợ {sc_key}: {sc_rel}")
+
     kd_rel = (deliverables.get("kdenlive") or {}).get("path", "")
     kd_live = (
         kdenlive.validate_project(w.path(kd_rel), run_melt=False)
@@ -1324,23 +1376,60 @@ def output_bundle_status(w):
         errors.extend(kd_live.get("errors") or ["Dự án Kdenlive thiếu tài nguyên tham chiếu."])
     elif not kd_saved.get("valid", True):
         errors.append("Dự án Kdenlive chưa vượt qua kiểm tra hợp lệ.")
+
+    mp4_dur = int((deliverables.get("mp4") or {}).get("duration_ms") or 0)
+    wav_dur = int((deliverables.get("wav") or {}).get("duration_ms") or 0)
+    dur_ok = bool(data.get("duration_consistent")) and mp4_dur > 0 and wav_dur > 0
+    if not dur_ok:
+        errors.append("Thời lượng MP4 và WAV chưa đồng bộ hoặc chưa được đo hợp lệ.")
+
+    if missing_any:
+        integrity = "MISSING"
+    elif modified_files:
+        integrity = "MODIFIED"
+    elif not kd_ok or not dur_ok:
+        integrity = "INVALID"
+    else:
+        integrity = "VALID"
+
+    # Evaluate freshness & QA approvals independently of integrity!
+    freshness_eval = {"freshness": "UNKNOWN", "reasons": [], "changed_dependencies": []}
+    qa_eval = []
+    try:
+        content = c if c is not None else w.load()[1]
+        freshness_eval = freshness.evaluate_bundle_freshness(
+            w, content, data, asset_states=asset_states
+        )
+        qa_eval = freshness.evaluate_qa_approvals(
+            w, content, asset_states=asset_states
+        )
+    except Exception:
+        pass
+
     return {
         **data,
         "exists": True,
+        "integrity": integrity,
+        "freshness": freshness_eval["freshness"],
+        "freshness_reasons": freshness_eval["reasons"],
+        "changed_dependencies": freshness_eval["changed_dependencies"],
+        "externally_modified_files": modified_files,
+        "qa_approvals": qa_eval,
         "deliverables": deliverables,
         "kdenlive_validation": {
             **kd_saved,
             "valid": kd_ok,
             "missing_media": kd_live.get("missing_media", []),
+            "subtitle_cue_count": kd_live.get("subtitle_cue_count", kd_saved.get("subtitle_cue_count", 0)),
             "errors": list(dict.fromkeys((kd_saved.get("errors") or []) + (kd_live.get("errors") or []))),
         },
-        "valid": len(errors) == 0 and bool(data.get("duration_consistent", True)),
+        "valid": integrity == "VALID",
         "errors": errors,
     }
 
 
 def export_kdenlive(w, p, c, cid, req=None, out_relpath=None, subtitle_relpath=None):
-    """Export a standalone editable `.kdenlive` project for a chapter without colliding sibling `.srt`."""
+    """Export a standalone editable `.kdenlive` project (resolving animated shots & native ASS subtitles)."""
     scope = dict(req or {"chapter_id": cid})
     scope.setdefault("chapter_id", cid)
     dt = naming.now_vn()
@@ -1349,11 +1438,24 @@ def export_kdenlive(w, p, c, cid, req=None, out_relpath=None, subtitle_relpath=N
             kd_path = w.path(out_relpath)
             srt_rel = subtitle_relpath
         else:
-            # Reserve whole stem across .kdenlive and .srt atomically under lock!
             stem_info = naming.bundle_filenames(p.title, dt=dt, output_dir=w.path("output"))
             kd_path = w.path(stem_info["kdenlive"])
             srt_rel = subtitle_relpath or stem_info["srt"]
         clips, _, _, _ = collect(c, scope)
+        # Resolve any animated shot compositions so standalone Kdenlive matches final render!
+        animated_map = {}
+        ch = c.chapters[cid]
+        shots_by_id = {sh.id: sh for sh in ch.storyboard}
+        lines_by_id = {ln.id: ln for seg in ch.segments for ln in seg.lines}
+        assets_by_id = {a.id: a for a in c.assets}
+        for cl in clips:
+            if cl.track == "V1" and cl.shot_id in shots_by_id:
+                anim_mp4 = _resolve_animated_shot_video(
+                    w, c, cl, shots_by_id[cl.shot_id], clips, assets_by_id, lines_by_id,
+                    c.render.width, c.render.height, c.render.fps, c.render.crf,
+                )
+                if anim_mp4 is not None:
+                    animated_map[cl.id] = anim_mp4
         has_sub_cues = any(cl.track == "V4" and cl.text for cl in clips)
         if not subtitle_relpath and has_sub_cues:
             srt_path = w.path(srt_rel) if srt_rel else kd_path.with_suffix(".srt")
@@ -1362,7 +1464,14 @@ def export_kdenlive(w, p, c, cid, req=None, out_relpath=None, subtitle_relpath=N
         elif not subtitle_relpath:
             subtitle_relpath = None
         info = kdenlive.export_project(
-            w, p, c, scope, kd_path, subtitle_relpath=subtitle_relpath, dt=dt
+            w,
+            p,
+            c,
+            scope,
+            kd_path,
+            subtitle_relpath=subtitle_relpath,
+            animated_shot_map=animated_map or None,
+            dt=dt,
         )
     validation = kdenlive.validate_project(kd_path)
     return {**info, "validation": validation}
@@ -1370,14 +1479,32 @@ def export_kdenlive(w, p, c, cid, req=None, out_relpath=None, subtitle_relpath=N
 
 def render(job, req):
     w = job.w
-    p, c, rev = w.load()
     mix = req.get("mix", False)
     preview = req.get("preview", False)
     is_final_bundle = (not mix) and (not preview) and (not req.get("shot_id")) and (not req.get("segment_id"))
+    chapter_ids = list(req.get("chapter_ids") or [req["chapter_id"]])
 
-    # Capture clean pre-render Git input commit BEFORE rendering to avoid circular commit hashes!
+    # Capture ONE consistent snapshot + pre-render Git input commit BEFORE rendering!
     input_git_commit = ""
     input_git_branch = ""
+    if is_final_bundle:
+        git_service.preflight(w.root, allow_uninitialized=True)
+    with w.mutex, w.lock():
+        p, c, rev = w.load()
+        if is_final_bundle:
+            # Protect externally edited Kdenlive / output deliverables before overwriting!
+            prev_status = output_bundle_status(w, c)
+            ext_mods = prev_status.get("externally_modified_files") or []
+            if ext_mods:
+                if git_service.is_repo(w.root):
+                    w.checkpoint("checkpoint", "bao toan ban chinh sua ben ngoai trong output")
+                if not req.get("force_replace_external"):
+                    raise StudioError(
+                        "Tệp đầu ra đã được chỉnh sửa bên ngoài ("
+                        + ", ".join(ext_mods[:3])
+                        + "). Đã lưu bản chỉnh sửa vào Git; hãy xác nhận thay thế (force_replace_external) trước khi xuất bộ mới."
+                    )
+            git_service.flush_edit_session(w.root, "render")
     if is_final_bundle and git_service.is_repo(w.root):
         st_before = git_service.status(w.root)
         if not st_before["clean"]:
@@ -1401,26 +1528,190 @@ def render(job, req):
         job.check()
 
         export_dt = naming.now_vn()
-        bundle = (
-            naming.bundle_filenames(p.title, dt=export_dt, output_dir=w.path("output"))
-            if is_final_bundle
-            else None
+        collected_clips = collect(c, req)[0]
+        srt_bytes = (
+            (tmp / "captions.srt").read_bytes()
+            if (tmp / "captions.srt").exists()
+            else subtitles(collected_clips).encode("utf-8")
         )
 
-        # For full final output bundle, also produce the synchronized lossless master WAV!
-        wav_asset = None
-        if is_final_bundle and bundle:
-            job.update("Đang kết xuất âm thanh master WAV", 92)
-            tmp_wav = tmp / "master-mix"
-            tmp_wav.mkdir(parents=True, exist_ok=True)
-            wav_req = {**req, "mix": True}
-            wav_args, _ = compile_render(w, c, wav_req, tmp_wav)
-            if job.process(wav_args, cwd=tmp_wav, log=True):
-                raise StudioError("FFmpeg gặp lỗi khi kết xuất âm thanh master WAV.")
-            job.check()
+        if not is_final_bundle:
+            path = tmp / ("mix.wav" if mix else "render.mp4")
+            a = register(
+                w,
+                path,
+                "mixes" if mix else "exports",
+                ("Bản phối" if mix else "Bản xem thử") + " · " + p.title,
+                "ffmpeg",
+                chapter_id=req["chapter_id"],
+                dt=export_dt,
+                parameters={"revision": rev, "settings": c.render.model_dump()},
+            )
+            measure = tmp / "levels.txt"
+            if measure.exists():
+                import re
+                peaks = re.findall(r"Peak_level=(-?[0-9.]+)", measure.read_text())
+                if peaks:
+                    a.parameters["peak_db"] = float(peaks[-1])
+            current = freshness.build_fingerprints(c)
+            keys = ["timeline:" + k for k in chapter_ids]
+            keys += ["asset:" + clip.asset_id for clip in collected_clips if clip.asset_id]
+            if not mix:
+                keys += ["render-settings", "animation-profile"]
+            a.deps = {k: current[k] for k in keys if k in current}
+            w.mutate(lambda pr, co: co.assets.append(a))
+            if (tmp / "captions.srt").exists():
+                sub_stem = Path(a.path).stem
+                for ext in ("srt", "ass"):
+                    atomic(w.path(f"editing/subtitles/{sub_stem}.{ext}"), (tmp / f"captions.{ext}").read_bytes())
+                atomic(
+                    w.path(f"editing/subtitles/{sub_stem}.json"),
+                    encode([cl.model_dump() for cl in collected_clips if cl.track == "V4"]),
+                )
+            return {"asset_id": a.id, "path": a.path, "duration_ms": a.duration_ms}
+
+        # --- STAGED ATOMIC PUBLICATION FOR FINAL 4-FILE OUTPUT BUNDLE ---
+        bundle = naming.bundle_filenames(p.title, dt=export_dt, output_dir=w.path("output"))
+        stage_dir = tmp / "stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Produce master WAV inside staging
+        job.update("Đang kết xuất âm thanh master WAV", 90)
+        tmp_wav = tmp / "master-mix"
+        tmp_wav.mkdir(parents=True, exist_ok=True)
+        wav_args, _ = compile_render(w, c, {**req, "mix": True}, tmp_wav)
+        if job.process(wav_args, cwd=tmp_wav, log=True):
+            raise StudioError("FFmpeg gặp lỗi khi kết xuất âm thanh master WAV.")
+        job.check()
+
+        staged_mp4 = stage_dir / Path(bundle["mp4"]).name
+        staged_wav = stage_dir / Path(bundle["wav"]).name
+        staged_srt = stage_dir / Path(bundle["srt"]).name
+        staged_kd = stage_dir / Path(bundle["kdenlive"]).name
+
+        shutil.copyfile(tmp / "render.mp4", staged_mp4)
+        shutil.copyfile(tmp_wav / "mix.wav", staged_wav)
+        atomic(staged_srt, srt_bytes)
+
+        # 2. Pre-validate staged MP4 & WAV durations BEFORE touching output/
+        from .media import probe as media_probe
+
+        _, mp4_dur = media_probe(staged_mp4)
+        _, wav_dur = media_probe(staged_wav)
+        if mp4_dur <= 0 or wav_dur <= 0 or abs(mp4_dur - wav_dur) > 350:
+            raise StudioError(
+                f"Kiểm tra thời lượng thất bại trong vùng tạm (MP4={mp4_dur}ms, WAV={wav_dur}ms). Bộ đầu ra cũ vẫn được giữ nguyên."
+            )
+
+        # 3. Export staged Kdenlive + native editable `.kdenlive{uuid}.ass` with relative paths targeted to output/
+        job.update("Đang xuất dự án Kdenlive và kiểm chứng bộ 4 tệp", 95)
+        kd_export = kdenlive.export_project(
+            w,
+            p,
+            c,
+            req,
+            staged_kd,
+            subtitle_relpath=bundle["srt"],
+            subtitle_source_path=staged_srt,
+            final_parent_dir=w.path("output"),
+            animated_shot_map=animated_map,
+            dt=export_dt,
+        )
+        staged_ass = Path(kd_export["native_subtitle_ass"]) if kd_export.get("native_subtitle_ass") else None
+
+        # Capture previous bundle info for rollback & post-publish superseded cleanup
+        prev_manifest_path = w.path("output/bundle-manifest.json")
+        prev_manifest_bytes = prev_manifest_path.read_bytes() if prev_manifest_path.is_file() else None
+        prev_bundle_rels: list[str] = []
+        if prev_manifest_bytes is not None:
+            from .storage import read_json
+            prev_data = read_json(prev_manifest_path)
+            for dk in ("wav", "srt", "mp4", "kdenlive"):
+                drel = ((prev_data.get("deliverables") or {}).get(dk) or {}).get("path", "")
+                if drel:
+                    prev_bundle_rels.append(drel)
+            for sc in (prev_data.get("sidecars") or {}).values():
+                if sc.get("path"):
+                    prev_bundle_rels.append(sc["path"])
+
+        # Snapshot workspace documents for clean rollback if publication/validation fails
+        from .storage import docs as storage_docs
+        prev_docs = storage_docs(*w.load()[:2])
+
+        published_paths: list[Path] = []
+        rollback_dir = tmp / "rollback"
+        rollback_dir.mkdir(parents=True, exist_ok=True)
+        backed_up_prev: list[tuple[Path, Path]] = []
+
+        try:
+            # Re-verify external edits right before publication (protects edits made during render!)
+            live_bundle_pre_pub = output_bundle_status(w, c)
+            if (
+                live_bundle_pre_pub.get("externally_modified_files")
+                and not req.get("force_replace_external")
+            ):
+                if git_service.is_repo(w.root):
+                    git_service.commit(
+                        w.root,
+                        "editing: sao luu chinh sua ngoai ung dung truoc khi xuat moi",
+                        allow_empty=False,
+                    )
+                raise StudioError(
+                    "Phát hiện tệp đầu ra đã bị chỉnh sửa bên ngoài trong lúc kết xuất ("
+                    + ", ".join(live_bundle_pre_pub["externally_modified_files"])
+                    + "). Đã tự động lưu checkpoint Git để bảo vệ bản sửa ngoài."
+                )
+
+            # Move staged deliverables into output/ atomically via sibling temp + os.replace
+            w.path("output").mkdir(parents=True, exist_ok=True)
+            pub_pairs = [
+                (staged_mp4, w.path(bundle["mp4"])),
+                (staged_wav, w.path(bundle["wav"])),
+                (staged_srt, w.path(bundle["srt"])),
+                (staged_kd, w.path(bundle["kdenlive"])),
+            ]
+            if staged_ass and staged_ass.is_file():
+                pub_pairs.append((staged_ass, w.path("output/" + staged_ass.name)))
+
+            for src_f, dst_f in pub_pairs:
+                if dst_f.exists():
+                    rb = rollback_dir / dst_f.name
+                    shutil.copyfile(dst_f, rb)
+                    backed_up_prev.append((rb, dst_f))
+                tmp_dst = dst_f.parent / (f".{dst_f.name}.stage.tmp")
+                published_paths.append(tmp_dst)
+                shutil.copyfile(src_f, tmp_dst)
+                os.replace(tmp_dst, dst_f)
+                published_paths.append(dst_f)
+
+            # Validate published Kdenlive with real headless MLT (`melt`) from `/`!
+            kd_validation = kdenlive.validate_project(w.path(bundle["kdenlive"]))
+            bundle_manifest = build_output_bundle_manifest(
+                w,
+                p,
+                c,
+                req["chapter_id"],
+                bundle,
+                chapter_ids=chapter_ids,
+                input_git_commit=input_git_commit,
+                input_git_branch=input_git_branch,
+                kd_export=kd_export,
+                kd_validation=kd_validation,
+                mp4_duration_ms=mp4_dur,
+                wav_duration_ms=wav_dur,
+                write_manifest=False,
+            )
+            if not bundle_manifest["valid"]:
+                raise StudioError(
+                    "Bộ 4 sản phẩm đầu ra chưa hợp lệ: "
+                    + "; ".join(kd_validation.get("errors") or ["Kiểm tra lại thời lượng và tệp đầu ra."])
+                )
+
+            # Register new MP4 & WAV assets with deterministic dependency fingerprints
+            input_fps = bundle_manifest["input_fingerprints"]
             wav_asset = register(
                 w,
-                tmp_wav / "mix.wav",
+                w.path(bundle["wav"]),
                 "mixes",
                 f"Âm thanh master · {p.title}",
                 "ffmpeg",
@@ -1430,116 +1721,106 @@ def render(job, req):
                     "revision": rev,
                     "bundle_stem": bundle["stem"],
                     "input_git_commit": input_git_commit,
+                    "lifecycle_status": "approved",
                 },
             )
+            audio_asset_ids = {
+                cl.asset_id
+                for cl in collected_clips
+                if cl.track.startswith("A") and cl.asset_id
+            }
+            wav_asset.deps = {
+                k: v
+                for k, v in input_fps.items()
+                if k.startswith(("audio-mix:", "line:", "voice:"))
+                or (k.startswith("asset:") and k.split(":", 1)[1] in audio_asset_ids)
+            }
 
-        path = tmp / ("mix.wav" if mix else "render.mp4")
-        a = register(
-            w,
-            path,
-            "mixes" if mix else "exports",
-            (
-                "Bản phối"
-                if mix
-                else ("Bản xem thử" if preview else "Bản kết xuất")
-            )
-            + " · "
-            + p.title,
-            "ffmpeg",
-            chapter_id=req["chapter_id"],
-            rel_path=(bundle["mp4"] if bundle else ""),
-            dt=export_dt,
-            parameters={
-                "revision": rev,
-                "settings": c.render.model_dump(),
-                **({"bundle_stem": bundle["stem"], "input_git_commit": input_git_commit} if bundle else {}),
-            },
-        )
-        measure = tmp / "levels.txt"
-        if measure.exists():
-            import re
-
-            peaks = re.findall(r"Peak_level=(-?[0-9.]+)", measure.read_text())
-            if peaks:
-                a.parameters["peak_db"] = float(peaks[-1])
-        current = dependencies(c)
-        collected_clips = collect(c, req)[0]
-        keys = [
-            "timeline:" + k for k in (req.get("chapter_ids") or [req["chapter_id"]])
-        ]
-        keys += [
-            "asset:" + clip.asset_id for clip in collected_clips if clip.asset_id
-        ]
-        if not mix:
-            keys += ["render-settings"]
-        a.deps = {k: current[k] for k in keys if k in current}
-        if wav_asset is not None:
-            wav_asset.deps = {k: current[k] for k in keys if k in current and k != "render-settings"}
-
-        def attach_outputs(proj, cont):
-            if wav_asset is not None:
-                cont.assets.append(wav_asset)
-            cont.assets.append(a)
-
-        w.mutate(attach_outputs)
-
-        # Write subtitles to editing/subtitles/ AND (for final bundle) synchronized output/<stem>.srt
-        srt_bytes = (
-            (tmp / "captions.srt").read_bytes()
-            if (tmp / "captions.srt").exists()
-            else subtitles(collected_clips).encode("utf-8")
-        )
-        if (tmp / "captions.srt").exists():
-            for ext in ("srt", "ass"):
-                atomic(
-                    w.path(f"editing/subtitles/{a.id}.{ext}"),
-                    (tmp / f"captions.{ext}").read_bytes(),
-                )
-            atomic(
-                w.path(f"editing/subtitles/{a.id}.json"),
-                encode([cl.model_dump() for cl in collected_clips if cl.track == "V4"]),
-            )
-
-        bundle_manifest = None
-        if is_final_bundle and bundle:
-            job.update("Đang xuất dự án Kdenlive và kiểm chứng bộ 4 tệp", 96)
-            atomic(w.path(bundle["srt"]), srt_bytes)
-            # Use the EXACT single snapshot (p, c) used for MP4 & WAV so concurrent edits never mix revisions!
-            kd_export = kdenlive.export_project(
+            a = register(
                 w,
-                p,
-                c,
-                req,
-                w.path(bundle["kdenlive"]),
-                subtitle_relpath=bundle["srt"],
-                animated_shot_map=animated_map,
+                w.path(bundle["mp4"]),
+                "exports",
+                f"Bản kết xuất · {p.title}",
+                "ffmpeg",
+                chapter_id=req["chapter_id"],
+                rel_path=bundle["mp4"],
                 dt=export_dt,
+                parameters={
+                    "revision": rev,
+                    "settings": c.render.model_dump(),
+                    "bundle_stem": bundle["stem"],
+                    "input_git_commit": input_git_commit,
+                    "lifecycle_status": "approved",
+                },
             )
-            kd_validation = kdenlive.validate_project(w.path(bundle["kdenlive"]))
-            bundle_manifest = build_output_bundle_manifest(
-                w,
-                p,
-                c,
-                req["chapter_id"],
-                bundle,
-                input_git_commit=input_git_commit,
-                input_git_branch=input_git_branch,
-                kd_export=kd_export,
-                kd_validation=kd_validation,
-                mp4_duration_ms=a.duration_ms,
-                wav_duration_ms=wav_asset.duration_ms if wav_asset else 0,
-            )
-            if not bundle_manifest["valid"]:
-                raise StudioError(
-                    "Bộ 4 sản phẩm đầu ra chưa hợp lệ: "
-                    + "; ".join(kd_validation.get("errors") or ["Kiểm tra lại thời lượng và tệp đầu ra."])
-                )
-            w.checkpoint("release", f"xuat bo 4 san pham {bundle['stem']}")
+            measure = tmp / "levels.txt"
+            if measure.exists():
+                import re
+                peaks = re.findall(r"Peak_level=(-?[0-9.]+)", measure.read_text())
+                if peaks:
+                    a.parameters["peak_db"] = float(peaks[-1])
+            a.deps = dict(input_fps)
 
-        result = {"asset_id": a.id, "path": a.path, "duration_ms": a.duration_ms}
-        if bundle_manifest:
-            result["bundle"] = bundle_manifest
-        return result
+            def attach_outputs(proj, cont):
+                # Mark superseded previous bundle assets cleanly without changing their hashes
+                for old_a in cont.assets:
+                    if old_a.path in prev_bundle_rels and old_a.path not in (bundle["mp4"], bundle["wav"]):
+                        old_a.parameters["lifecycle_status"] = "superseded"
+                        old_a.parameters["superseded_by"] = a.id if old_a.category == "exports" else wav_asset.id
+                cont.assets.append(wav_asset)
+                cont.assets.append(a)
+
+            w.mutate(attach_outputs)
+
+            # Write semantic working subtitles into editing/subtitles/{stem}.{srt,ass,json}
+            if (tmp / "captions.srt").exists():
+                for ext in ("srt", "ass"):
+                    atomic(
+                        w.path(f"editing/subtitles/{bundle['stem']}.{ext}"),
+                        (tmp / f"captions.{ext}").read_bytes(),
+                    )
+                atomic(
+                    w.path(f"editing/subtitles/{bundle['stem']}.json"),
+                    encode([cl.model_dump() for cl in collected_clips if cl.track == "V4"]),
+                )
+
+            # Publish final manifest atomically
+            atomic(w.path(bundle["manifest"]), encode(bundle_manifest))
+
+            # Remove superseded previous bundle deliverables from output/ ONLY when preserved in Git!
+            new_bundle_set = {
+                bundle["wav"],
+                bundle["srt"],
+                bundle["mp4"],
+                bundle["kdenlive"],
+                *([("output/" + staged_ass.name)] if staged_ass else []),
+            }
+            for old_rel in prev_bundle_rels:
+                if old_rel in new_bundle_set or not old_rel.startswith("output/"):
+                    continue
+                old_fp = w.path(old_rel)
+                if old_fp.is_file() and git_service.is_repo(w.root) and git_service.file_in_history(w.root, old_rel):
+                    rb = rollback_dir / ("sup_" + old_fp.name)
+                    shutil.copyfile(old_fp, rb)
+                    backed_up_prev.append((rb, old_fp))
+                    old_fp.unlink()
+
+            w.checkpoint("release", f"xuat bo 4 san pham {bundle['stem']}")
+        except Exception:
+            # Atomic rollback: remove partially published new files, restore previous bundle & manifest & docs!
+            for pf in published_paths:
+                pf.unlink(missing_ok=True)
+            for rb, orig_dst in backed_up_prev:
+                if rb.is_file():
+                    shutil.copyfile(rb, orig_dst)
+            if prev_manifest_bytes is not None:
+                atomic(prev_manifest_path, prev_manifest_bytes)
+            else:
+                prev_manifest_path.unlink(missing_ok=True)
+            w.commit(prev_docs, snapshot=False)
+            raise
+
+        return {"asset_id": a.id, "path": a.path, "duration_ms": a.duration_ms, "bundle": bundle_manifest}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1547,6 +1828,7 @@ def render(job, req):
 def export_otio(w, c, cid):
     import opentimelineio as otio
 
+    p = w.load()[0]
     tl = c.chapters[cid].timeline
     t = otio.schema.Timeline(name=cid)
     rt = lambda ms: otio.opentime.RationalTime(ms, 1000)
@@ -1588,7 +1870,10 @@ def export_otio(w, c, cid):
             lane[1].append(clip)
             lane[0] = cl.start_ms + cl.duration_ms
     t.metadata["studio_warnings"] = warnings
-    path = "editing/exports/" + cid + "-" + uid()[:8] + ".otio"
+    export_dir = w.path("editing/exports")
+    export_dir.mkdir(parents=True, exist_ok=True)
+    fname = naming.semantic_filename(p.title, ".otio", directory=export_dir, max_stem_len=56)
+    path = "editing/exports/" + fname
     atomic(
         w.path(path),
         otio.adapters.write_to_string(t, adapter_name="otio_json").encode(),

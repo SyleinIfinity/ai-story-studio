@@ -240,13 +240,14 @@ def migrate_workspace(
     baseline_tag: str = "baseline-v1",
     release_tag: str = "",
     overwrite_agents: bool = True,
+    active_jobs: bool = False,
 ) -> dict[str, Any]:
     """Safely migrate a legacy workspace into canonical Git-managed architecture.
 
     Holds an exclusive workspace lease from read-only audit + external backup through
     final SHA-256 verification.
     """
-    resolved = Path(root).resolve()
+    resolved = git_service.preflight(root, allow_uninitialized=True, active_jobs=active_jobs)
     w = Workspace(resolved)
 
     # Validate bundle source inputs UP FRONT before creating backup or touching any file!

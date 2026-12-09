@@ -1,9 +1,11 @@
+import hashlib
 import os
 import signal
 import subprocess
 import threading
 import time
 
+from . import git_service
 from .storage import StudioError, Waiting, atomic, encode, now, read_json, uid
 
 active = {}
@@ -12,6 +14,14 @@ guard = threading.RLock()
 
 class Cancelled(StudioError):
     pass
+
+
+def _dirty_file_digest(w, path):
+    file = w.path(path)
+    if not file.is_file():
+        return None
+    with file.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 class Job:
@@ -30,6 +40,10 @@ class Job:
             events=[],
             result=None,
         )
+        if git_service.is_repo(w.root):
+            self.data["dirty_at_start"] = {
+                path: _dirty_file_digest(w, path) for path in git_service.changed_production_paths(w.root)
+            }
         self.proc = None
         self.path = w.path(".studio/tasks/" + self.data["id"] + ".json")
         self.last = 0
@@ -176,6 +190,17 @@ def history(w, recover=False):
     for file in path.glob("*.json"):
         d = read_json(w.path(str(file.relative_to(w.root))))
         if recover and d["status"] in ("running", "pending") and d["id"] not in active:
+            with w.mutex, w.lock():
+                git_service.preflight(w.root, allow_uninitialized=True)
+                if git_service.is_repo(w.root):
+                    w.load_unlocked()  # Replay any durable document journal first.
+                    paths = git_service.changed_production_paths(w.root)
+                    for path, original in d.get("dirty_at_start", {}).items():
+                        if path in paths and _dirty_file_digest(w, path) == original:
+                            paths.remove(path)
+                    paths.difference_update(w.local("edit-session", {}).get("paths", []))
+                    if paths:
+                        w.checkpoint("qa", f"recovery: {d['kind']} {d['id']}", paths=sorted(paths))
             d.update(
                 status="interrupted",
                 message="Ứng dụng đã đóng trước khi tác vụ hoàn tất.",

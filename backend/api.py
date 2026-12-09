@@ -4,6 +4,7 @@ import secrets
 import shutil
 import subprocess
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 from typing import Literal
@@ -16,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from filelock import FileLock, Timeout
 from pydantic import Field, ValidationError
 
-from . import compute, captions, flow, agents, git_service, kdenlive, lipsync, media, story, tasks, timeline
+from . import compute, captions, flow, agents, freshness, git_service, kdenlive, lifecycle, lipsync, media, naming, story, tasks, timeline
 from .models import (
     Category,
     Chapter,
@@ -183,21 +184,32 @@ def work():
 
 def snapshot(w):
     p, c, r = w.load()
-    deps = media.dependencies(c)
+    state = w.local("status", {})
+    deps = freshness.build_fingerprints(c, root=w.root)
     archived = media.obsolete(c)
+    asset_states = freshness.evaluate_assets(w, c)
+    bundle_st = timeline.output_bundle_status(w, c, asset_states=asset_states)
+    active_cid = state.get("chapter_id") if state.get("chapter_id") in c.chapters else p.chapters[0].id
     return dict(
         project=p,
         content=c,
         revision=r,
         path=str(w.root),
-        state=w.local("status", {}),
+        state=state,
         sessions=w.local("agent-sessions", {}),
         outdated=[
             a.id for a in c.assets if a.id not in archived and media.stale(a, deps)
         ],
-        missing=[a.id for a in c.assets if not w.asset_path(a).is_file()],
+        missing=[a.id for a in c.assets if a.id not in archived and not w.asset_path(a).is_file()],
         git=git_service.status(w.root),
-        output_bundle=timeline.output_bundle_status(w),
+        output_bundle=bundle_st,
+        freshness=freshness.regeneration_plan(
+            w,
+            c,
+            active_cid,
+            bundle_st,
+            asset_states=asset_states,
+        ),
     )
 
 
@@ -208,12 +220,15 @@ def activate(w):
             return snapshot(workspace)
         if workspace and any(j.w.root == workspace.root for j in tasks.active.values()):
             raise StudioError("Hãy chờ hoặc hủy tác vụ trước khi đổi dự án.")
+        git_service.preflight(w.root, allow_uninitialized=True)
         w.load()
         new = FileLock(w.path(".studio/open.lock"), thread_local=False)
         new.acquire(timeout=0)
         try:
-            data = snapshot(w)
+            if workspace:
+                _flush_edits(workspace, "workspace switch")
             tasks.history(w, recover=True)
+            data = snapshot(w)
             remember(w.root, data["project"])
         except BaseException:
             new.release()
@@ -412,6 +427,8 @@ def close():
     with gate:
         if tasks.active:
             raise StudioError("Hãy chờ hoặc hủy tác vụ trước khi đóng.")
+        if workspace:
+            _flush_edits(workspace, "close")
         if lease:
             lease.release()
         workspace = None
@@ -461,8 +478,26 @@ def save(req: Save):
             if key not in ("assets", "production"):
                 setattr(c, key, getattr(req.content, key))
 
-    w.mutate(update, req.revision)
+    with w.mutex:
+        git_service.preflight(w.root, allow_uninitialized=True)
+        with w.lock():
+            w.mutate(update, req.revision, manual_edit=git_service.is_repo(w.root))
+            session = w.local("edit-session", {})
+            if session and git_service.edit_session_due(session):
+                git_service.flush_edit_session(w.root, "autosave")
     return snapshot(w)
+
+
+def _flush_edits(w, reason):
+    with w.mutex, w.lock():
+        return git_service.flush_edit_session(w.root, reason)
+
+
+@app.post("/api/work/git/flush")
+def flush_edits():
+    w = work()
+    res = _flush_edits(w, "idle")
+    return {**res, "result": res, "overview": _git_overview_data(w)}
 
 
 class View(Model):
@@ -474,7 +509,10 @@ class View(Model):
 
 @app.post("/api/work/view")
 def view(req: View):
-    work().set_local("status", req.model_dump())
+    w = work()
+    if w.local("status", {}).get("module", "story") != req.module:
+        _flush_edits(w, "module switch")
+    w.set_local("status", req.model_dump())
     return {"ok": True}
 
 
@@ -632,14 +670,11 @@ def import_file(kind: Literal["media", "manuscript"], req: Import):
             a.deps = {key: current[key]}
         c.assets.append(a)
         if req.replace:
-            a.parameters["supersedes"] = req.replace
-            for chapter in c.chapters.values():
-                for cl in chapter.timeline.clips:
-                    if cl.asset_id == req.replace:
-                        cl.asset_id = a.id
-                for sh in chapter.storyboard:
-                    if sh.asset_id == req.replace:
-                        sh.asset_id = a.id
+            old = next((item for item in c.assets if item.id == req.replace), None)
+            if old is None:
+                raise StudioError("Không tìm thấy tài nguyên bị thay thế.")
+            lifecycle.replace_references(c, old, a)
+            a.parameters["lifecycle_status"] = "approved"
 
     w.mutate(update, req.revision)
     cat = (
@@ -654,6 +689,32 @@ def import_file(kind: Literal["media", "manuscript"], req: Import):
     )
     w.checkpoint(cat, f"nhap {file.name}")
     return snapshot(w)
+
+
+class PromoteCandidate(Model):
+    supersedes: Id | None = None
+    remove_superseded: bool = False
+
+
+class RejectCandidate(Model):
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+@app.post("/api/work/assets/{candidate_id}/promote")
+def promote_asset(candidate_id: Id, req: PromoteCandidate):
+    w = work()
+    with _git_mutation(w):
+        result = lifecycle.promote_candidate(w, candidate_id, req.supersedes,
+                                             remove_superseded=req.remove_superseded)
+        return {"result": result, "workspace": snapshot(w)}
+
+
+@app.post("/api/work/assets/{candidate_id}/reject")
+def reject_asset(candidate_id: Id, req: RejectCandidate):
+    w = work()
+    with _git_mutation(w):
+        result = lifecycle.reject_candidate(w, candidate_id, req.reason)
+        return {"result": result, "workspace": snapshot(w)}
 
 
 class FlowLimits(Model):
@@ -806,11 +867,14 @@ class TaskRequest(Model):
     force: bool = False
     preview: bool = False
     mix: bool = False
+    auto_branch: bool | None = None
+    force_replace_external: bool = False
 
 
 @app.post("/api/work/task")
 def task(req: TaskRequest):
     w = work()
+    git_service.preflight(w.root, allow_uninitialized=True, active_jobs=_has_active_jobs(w))
     p, c, _ = w.load()
     if req.chapter_id not in c.chapters or any(
         i not in c.chapters for i in req.chapter_ids
@@ -857,7 +921,24 @@ def task(req: TaskRequest):
             native.check_quota(native.subscription_limits())
         return fn(job, params)
 
-    return {"id": tasks.start(w, req.kind, params, execute)}
+    with _git_mutation(w, allow_uninitialized=True):
+        git_service.flush_edit_session(w.root, "task")
+        auto_branch = req.auto_branch
+        if auto_branch is None:
+            auto_branch = req.provider != "mock" and (
+                req.kind == "agent" or
+                (req.kind == "media" and media.is_batch(p, c, params))
+            )
+        if auto_branch and git_service.is_repo(w.root):
+            kind = req.role if req.kind == "agent" else "video"
+            if req.kind in ("align", "voice-preview") or (req.kind == "media" and req.media == "tts"):
+                kind = "audio"
+            if kind in ("visual", "quality"):
+                kind = "video"
+            topic = req.media if req.kind == "media" else req.kind
+            chapter = next(ref for ref in p.chapters if ref.id == req.chapter_id)
+            git_service.ensure_working_branch(w.root, kind, f"{topic}-{chapter.title}")
+        return {"id": tasks.start(w, req.kind, params, execute)}
 
 
 @app.get("/api/work/tasks")
@@ -867,7 +948,7 @@ def task_history():
     if not rows:
         return rows
     _, content, _ = w.load()
-    deps = media.dependencies(content)
+    deps = freshness.build_fingerprints(content, root=w.root)
     stale_ids = {
         a.id
         for a in content.assets
@@ -1022,7 +1103,8 @@ def copy_project(action: Literal["duplicate", "export"], req: Copy):
             if f.is_file():
                 items.append(rel)
         if action == "export":
-            filename = "story-studio-" + uid()[:8] + ".zip"
+            proj_now = w.load()[0]
+            filename = naming.semantic_filename(proj_now.title, ".zip", directory=dest, max_stem_len=56)
             with zipfile.ZipFile(dest / filename, "x", zipfile.ZIP_DEFLATED) as z:
                 for r in items:
                     z.write(w.path(r), str(r))
@@ -1081,13 +1163,21 @@ def _has_active_jobs(w):
         return any(j.w.root == w.root for j in tasks.active.values())
 
 
+@contextmanager
+def _git_mutation(w, *, allow_uninitialized=False):
+    with tasks.guard, w.mutex:
+        git_service.preflight(w.root, allow_uninitialized=allow_uninitialized, active_jobs=_has_active_jobs(w))
+        with w.lock():
+            yield
+
+
 def _git_overview_data(w):
     return {
         "status": git_service.status(w.root),
         "branches": git_service.list_branches(w.root),
         "tags": git_service.list_tags(w.root),
         "history": git_service.history(w.root, limit=60),
-        "output_bundle": timeline.output_bundle_status(w),
+        "output_bundle": timeline.output_bundle_status(w, w.load()[1]),
         "active_jobs": _has_active_jobs(w),
     }
 
@@ -1100,9 +1190,7 @@ def git_overview():
 @app.post("/api/work/git/init")
 def git_init_workspace():
     w = work()
-    with tasks.guard, w.mutex, w.lock():
-        if _has_active_jobs(w):
-            raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy trước khi khởi tạo Git.")
+    with _git_mutation(w, allow_uninitialized=True):
         p, c, _ = w.load()
         git_service.sync_quota_ledger(w.root, c.production.model_dump())
         res = git_service.init_repo(
@@ -1122,9 +1210,7 @@ class GitCheckpointReq(Model):
 @app.post("/api/work/git/checkpoint")
 def git_checkpoint(req: GitCheckpointReq):
     w = work()
-    with tasks.guard, w.mutex, w.lock():
-        if _has_active_jobs(w):
-            raise StudioError("Hãy chờ hoặc hủy tác vụ đang chạy trước khi tạo checkpoint.")
+    with _git_mutation(w):
         res = git_service.commit(w.root, req.message)
     return {"result": res, "overview": _git_overview_data(w)}
 
@@ -1141,7 +1227,7 @@ class GitBranchCreateReq(Model):
 def git_branch_create(req: GitBranchCreateReq):
     w = work()
     branch_name = req.name.strip() or git_service.suggest_branch_name(req.kind, req.topic)
-    with tasks.guard, w.mutex, w.lock():
+    with _git_mutation(w):
         res = git_service.create_branch(
             w.root,
             branch_name,
@@ -1160,7 +1246,7 @@ class GitBranchSwitchReq(Model):
 @app.post("/api/work/git/branch/switch")
 def git_branch_switch(req: GitBranchSwitchReq):
     w = work()
-    with tasks.guard, w.mutex, w.lock():
+    with _git_mutation(w):
         res = git_service.switch_branch(
             w.root,
             req.name,
@@ -1177,7 +1263,7 @@ class GitBranchMergeReq(Model):
 @app.post("/api/work/git/branch/merge")
 def git_branch_merge(req: GitBranchMergeReq):
     w = work()
-    with tasks.guard, w.mutex, w.lock():
+    with _git_mutation(w):
         res = git_service.merge_branch(
             w.root,
             req.source,
@@ -1195,7 +1281,7 @@ class GitTagReq(Model):
 @app.post("/api/work/git/tag")
 def git_tag_create(req: GitTagReq):
     w = work()
-    with tasks.guard, w.mutex, w.lock():
+    with _git_mutation(w):
         res = git_service.create_tag(w.root, req.name, message=req.message, ref=req.ref)
     return {"result": res, "overview": _git_overview_data(w)}
 
@@ -1214,7 +1300,7 @@ class GitRestoreReq(Model):
 @app.post("/api/work/git/restore")
 def git_restore_rev(req: GitRestoreReq):
     w = work()
-    with tasks.guard, w.mutex, w.lock():
+    with _git_mutation(w):
         res = git_service.restore_revision(
             w.root,
             req.ref,
@@ -1231,7 +1317,7 @@ class GitRevertReq(Model):
 @app.post("/api/work/git/revert")
 def git_revert_rev(req: GitRevertReq):
     w = work()
-    with tasks.guard, w.mutex, w.lock():
+    with _git_mutation(w):
         res = git_service.revert_commit(
             w.root,
             req.ref,
@@ -1242,7 +1328,67 @@ def git_revert_rev(req: GitRevertReq):
 
 @app.get("/api/work/output-bundle")
 def output_bundle():
-    return timeline.output_bundle_status(work())
+    w = work()
+    _, c, _ = w.load()
+    return timeline.output_bundle_status(w, c)
+
+
+@app.get("/api/work/freshness/{cid}")
+def work_freshness(cid: Id):
+    w = work()
+    _, c, _ = w.load()
+    if cid not in c.chapters:
+        raise StudioError("Không tìm thấy chương.")
+    bundle = timeline.output_bundle_status(w, c)
+    return freshness.regeneration_plan(w, c, cid, bundle)
+
+
+class QaApprovalReq(Model):
+    gate_id: str = Field(min_length=1, max_length=80)
+    chapter_id: Id
+    scope: str = Field("bundle", max_length=60)
+    notes: str = Field("", max_length=1000)
+
+
+@app.post("/api/work/qa/approve")
+def work_qa_approve(req: QaApprovalReq):
+    w = work()
+    with _git_mutation(w, allow_uninitialized=True):
+        _, c, _ = w.load()
+        if req.chapter_id not in c.chapters:
+            raise StudioError("Không tìm thấy chương.")
+        bundle = timeline.output_bundle_status(w, c)
+        if req.scope == "bundle":
+            bundle_cids = bundle.get("chapter_ids") or ([bundle["chapter_id"]] if bundle.get("chapter_id") else [])
+            if (
+                not bundle.get("valid")
+                or bundle.get("integrity") != "VALID"
+                or bundle.get("freshness") != "CURRENT"
+            ):
+                raise StudioError(
+                    f"Chỉ được duyệt QA cho bộ đầu ra hợp lệ và mới nhất (hiện tại: Toàn vẹn={bundle.get('integrity')}, Độ mới={bundle.get('freshness')})."
+                )
+            if bundle_cids and req.chapter_id not in bundle_cids:
+                raise StudioError("Bộ đầu ra hiện tại không thuộc chương đang chọn để duyệt QA.")
+        reviewed_outputs = {
+            row["path"]: row["sha256"]
+            for row in (bundle.get("deliverables") or {}).values()
+            if row.get("path") and row.get("sha256")
+        }
+        for row in (bundle.get("sidecars") or {}).values():
+            if row.get("path") and row.get("sha256"):
+                reviewed_outputs[row["path"]] = row["sha256"]
+        entry = freshness.record_qa_approval(
+            w,
+            c,
+            req.gate_id,
+            chapter_id=req.chapter_id,
+            scope=req.scope,
+            reviewed_outputs=reviewed_outputs,
+            notes=req.notes,
+        )
+        w.checkpoint("qa", f"duyet cong chat luong {req.gate_id}")
+    return {"approval": entry, "freshness": freshness.regeneration_plan(w, c, req.chapter_id, bundle)}
 
 
 class Restore(Model):
@@ -1255,10 +1401,11 @@ def restore(vid: Id, req: Restore):
     sub = w.path(f".studio/versions/{vid}")
     if not sub.is_dir():
         raise StudioError("Không tìm thấy phiên bản.")
-    with w.lock():
+    with _git_mutation(w, allow_uninitialized=True):
         p, c, r = w.load_unlocked()
         if r != req.revision:
             raise Conflict("Dự án đã thay đổi. Hãy tải lại.")
+        git_service.flush_edit_session(w.root, "restore")
         w.restore(vid)
     return snapshot(w)
 

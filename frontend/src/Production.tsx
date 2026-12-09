@@ -1112,11 +1112,14 @@ export function Production() {
               </div>
               <OutputBundleCard
                 bundle={d.w.output_bundle}
+                freshness={d.w.freshness}
+                chapterId={d.cid}
                 onRefresh={() =>
                   d.run(async () => {
+                    await d.save()
                     const next = await api('work/read')
                     d.setW(next)
-                    d.notice('Đã cập nhật trạng thái bộ 4 sản phẩm đầu ra.')
+                    d.notice('Đã cập nhật trạng thái bộ 4 sản phẩm đầu ra và độ mới phụ thuộc.')
                   })
                 }
               />
@@ -1526,11 +1529,29 @@ function ProduceDialog({
         )
           return
       }
+      let forceReplaceExternal = false
+      if (
+        rendering &&
+        !audio &&
+        !preview &&
+        d.w.output_bundle?.externally_modified_files?.length
+      ) {
+        if (
+          !confirm(
+            'Phát hiện chỉnh sửa ngoài ứng dụng trên bộ đầu ra (' +
+              d.w.output_bundle.externally_modified_files.join(', ') +
+              '). Ứng dụng sẽ lưu checkpoint Git bảo vệ bản cũ trước khi xuất đè. Tiếp tục?',
+          )
+        )
+          return
+        forceReplaceExternal = true
+      }
       await d.task({
         kind: rendering ? 'render' : 'media',
         provider: rendering ? 'local' : provider,
         media: audio ? 'tts' : 'image',
         force,
+        force_replace_external: forceReplaceExternal,
         shot_filter: shotFilter,
         mix: audio && rendering,
         preview,

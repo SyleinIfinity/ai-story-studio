@@ -249,7 +249,18 @@ def test_production_regeneration_and_ffmpeg(w, tmp_path):
 
     w.mutate(adjust)
     second = render()
-    assert second["path"] != first["path"] and w.path(first["path"]).exists()
+    assert second["path"] != first["path"]
+    assert w.path(second["path"]).is_file()
+    # ARCH-04: output/ keeps ONE active bundle; superseded bundle stays recoverable in Git history
+    assert not w.path(first["path"]).exists()
+    hist = subprocess.run(
+        ["git", "log", "--all", "--format=%H", "--", first["path"]],
+        cwd=w.root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert hist.stdout.strip() != ""
     assert render(mix=True)["path"].endswith(".wav")
     assert render(segment_id="s1", preview=True)["duration_ms"] < second["duration_ms"]
     p, c, _ = w.load()
@@ -549,8 +560,9 @@ def test_render_presets_overlays_and_captions(w, tmp_path):
     w.mutate(prepare)
     result = job(w, "render", dict(chapter_id=cid), timeline.render)
     assert result["duration_ms"] >= len(get_args(Effect)) * 400 - 70
+    stem = result["bundle"]["stem"]
     assert (
-        w.path("editing/subtitles/" + result["asset_id"] + ".srt")
+        w.path(f"editing/subtitles/{stem}.srt")
         .read_text()
         .endswith("Dòng chữ ở trên\n")
     )
