@@ -1,5 +1,6 @@
 import re
 
+from .media import available
 from .models import (
     Chapter,
     ChapterRef,
@@ -129,6 +130,10 @@ def sample_proposal(kind, index=0):
 
 def accept(p, c, cid, proposal):
     ch = c.chapters[cid]
+    if proposal.storyboard is not None:
+        inactive = {a.id for a in c.assets if not available(a)}
+        if any(inactive.intersection((shot.asset_id, *shot.references)) for shot in proposal.storyboard):
+            raise StudioError("Đề xuất sử dụng hình ảnh chưa được duyệt.")
     for key in ["manuscript", "outline", "segments", "storyboard", "audio_plan"]:
         value = getattr(proposal, key)
         if value is not None:
@@ -143,7 +148,7 @@ def accept(p, c, cid, proposal):
             raise StudioError("Clip trong đề xuất không tồn tại.")
         attrs = change.model_dump(exclude_none=True, exclude={"clip_id"})
         if change.asset_id and not any(
-            a.id == change.asset_id
+            a.id == change.asset_id and available(a)
             and (a.kind == "audio") == target.track.startswith("A")
             for a in c.assets
         ):
@@ -164,7 +169,7 @@ def accept(p, c, cid, proposal):
         )
         if not cue.asset_id:
             continue
-        if not any(a.id == cue.asset_id and a.kind == "audio" for a in c.assets):
+        if not any(a.id == cue.asset_id and a.kind == "audio" and available(a) for a in c.assets):
             raise StudioError("Thiếu tệp âm thanh cho sự kiện.")
         anchors = [
             x

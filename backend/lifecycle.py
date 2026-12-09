@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from . import git_service, media
+from . import git_service, media, relink
 from .storage import MEDIA_EXT, StudioError, docs, read_json, shared, uid
 
 
@@ -24,9 +24,9 @@ def _strings(value):
 
 def _export_references(w, add):
     def reference(value, base, source):
+        value = re.sub(r"^-?\d+(?:\.\d+)?:", "", value)
         if value.startswith("file:"):
             value = unquote(urlsplit(value).path)
-        value = re.sub(r"^-?\d+(?:\.\d+)?:", "", value)
         if (Path(value).suffix.lower() not in MEDIA_EXT | {".srt", ".ass", ".mlt", ".kdenlive", ".json"}
                 or "\n" in value or "\0" in value):
             return
@@ -65,7 +65,7 @@ def _export_references(w, add):
                 reference(value, base, str(rel))
                 if value.startswith(("visual/", "editing/", "audio/", "output/")):
                     reference(value, w.root, str(rel))
-            elif value.startswith(("[", "{")):
+            elif re.split(r"[.:]", prop.get("name", ""))[-1] in ("studio_baked_effects", "subtitlesList"):
                 for entry in _strings(json.loads(value)):
                     reference(entry, base, str(rel))
                     reference(entry, w.root, str(rel))
@@ -104,6 +104,27 @@ def active_references(w, content=None) -> dict[str, list[str]]:
     for (cid, line), take in media.selected_speech(c).items():
         add(take.path, f"speech:{cid}:{line}")
     _export_references(w, add)
+    for page in w.path("review").rglob("*.html"):
+        source = page.relative_to(w.root).as_posix()
+
+        def retain(url):
+            parsed = urlsplit(url)
+            if not parsed.netloc and parsed.scheme in ("", "file") and parsed.path:
+                path = (page.parent / unquote(parsed.path)).resolve()
+                if path.is_relative_to(w.root):
+                    add(path.relative_to(w.root).as_posix(), source)
+            return url
+
+        relink._ReviewLinks(w.path(source).read_text(encoding="utf-8"), retain)
+    pack = c.metadata.animation_profile.mouth_sprite_dir
+    if pack:
+        manifest = (w.root / pack / "manifest.json").resolve()
+        if manifest.is_relative_to(w.root) and manifest.is_file():
+            for name in _strings(read_json(manifest)):
+                if name.lower().endswith(".png"):
+                    path = (manifest.parent / name).resolve()
+                    if path.is_relative_to(w.root):
+                        add(path.relative_to(w.root).as_posix(), str(manifest.relative_to(w.root)))
     return {path: sorted(sources) for path, sources in refs.items()}
 
 
@@ -138,7 +159,37 @@ def replace_references(content, old, candidate):
     old.parameters.update(lifecycle_status="superseded", superseded_by=candidate.id)
 
 
-def promote_candidate(w, candidate_id, supersedes=None, *, remove_superseded=False):
+def attach_target(content, candidate, target):
+    """Attach only within the recorded slot. Preserve independent editorial choices."""
+    chapter = content.chapters[target["chapter_id"]]
+    old_id = target.get("replaces_asset_id", "")
+    shot_id, profile_id, line_id = (target.get(k, "") for k in ("shot_id", "profile_id", "line_id"))
+    if profile_id:
+        profile = next(p for p in content.characters + content.backgrounds if p.id == profile_id)
+        profile.references = [i for i in profile.references if i != old_id] + [candidate.id]
+    if shot_id:
+        shot = next(sh for sh in chapter.storyboard if sh.id == shot_id)
+        shot.asset_id = candidate.id
+    if line_id:
+        candidate.line_id = line_id
+    for clip in chapter.timeline.clips:
+        if clip.asset_id not in ("", old_id):
+            continue
+        if shot_id:
+            matches = clip.shot_id == shot_id and clip.track == "V1"
+        elif line_id:
+            matches = clip.line_id == line_id and clip.track in ("A1", "A2")
+        else:
+            matches = not profile_id and old_id and clip.asset_id == old_id and clip.segment_id == target.get("segment_id", "")
+        if matches:
+            clip.asset_id = candidate.id
+
+
+def promote_candidate(w, candidate_id, supersedes=None, *, remove_superseded=False, old_asset_id=None):
+    if old_asset_id is not None:
+        if supersedes is not None and old_asset_id != supersedes:
+            raise StudioError("Mã tài nguyên thay thế không nhất quán.")
+        supersedes = old_asset_id
     with w.mutex:
         git_service.preflight(w.root)
         with w.lock():
@@ -156,16 +207,31 @@ def promote_candidate(w, candidate_id, supersedes=None, *, remove_superseded=Fal
                 git_service.require_trackable(w.root, candidate.path)
                 if candidate.parameters.get("lifecycle_status") in ("rejected", "superseded"):
                     raise StudioError("Ứng viên không còn khả dụng.")
-                if supersedes:
-                    old = _asset(c, supersedes)
-                    replace_references(c, old, candidate)
+                target = candidate.parameters.get("candidate_target")
+                old_id = supersedes
+                if target:
+                    if candidate.parameters.get("lifecycle_status") == "approved":
+                        return
+                    old_id = target["replaces_asset_id"]
+                    if ((supersedes is not None and supersedes != old_id)
+                            or media.target_asset_id(c, target, candidate.category) != old_id
+                            or media.stale(candidate, media.dependencies(c))):
+                        raise StudioError("Đích hoặc đầu vào của ứng viên đã thay đổi.")
+                    attach_target(c, candidate, target)
+                if old_id:
+                    old = _asset(c, old_id)
+                    if target:
+                        if not any(i == old_id for i, _ in _asset_consumers(c)):
+                            old.parameters.update(lifecycle_status="superseded", superseded_by=candidate.id)
+                    else:
+                        replace_references(c, old, candidate)
                 candidate.parameters["lifecycle_status"] = "approved"
                 if candidate.line_id and candidate.kind == "audio":
                     # Manifest order determines the latest take for this line.
                     c.assets.remove(candidate)
                     c.assets.append(candidate)
                 paths.add(candidate.path)
-                if supersedes and remove_superseded:
+                if old_id and remove_superseded:
                     path = w.asset_path(old)
                     shared_path = any(a.id != old.id and a.path == old.path for a in c.assets)
                     if path.is_file() and not shared_path and old.path not in active_references(w, c):
@@ -219,3 +285,9 @@ def reject_candidate(w, candidate_id, reason):
                 w.commit(previous, snapshot=False)
                 raise
             return {"candidate_id": candidate_id, "checkpoint": checkpoint}
+
+
+def reorganize_assets(w, moves: list[dict], *, update_kdenlive: bool = True,
+                      update_review_html: bool = True, commit_message: str = ""):
+    """Relocate immutable media and its editable consumers under one workspace lock."""
+    return relink.reorganize(w, moves, update_kdenlive, update_review_html, commit_message)

@@ -216,6 +216,9 @@ class Workspace:
         return self
 
     def recover(self):
+        if self.path(".studio/cache/relink-pending.json").exists():
+            from . import relink
+            relink.recover(self)
         journal = self.path(".studio/pending.json")
         if journal.exists():
             entry = read_json(journal)

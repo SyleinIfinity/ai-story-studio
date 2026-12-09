@@ -655,6 +655,7 @@ def import_file(kind: Literal["media", "manuscript"], req: Import):
             req.license,
             existing=c.assets,
             parameters={"original_name": file.name},
+            project_title=p.title,
             chapter_id=req.chapter_id,
             segment_id=req.segment_id,
             line_id=req.line_id,
@@ -865,6 +866,8 @@ class TaskRequest(Model):
     retry_of: str = ""
     approved: bool = False
     force: bool = False
+    candidate_only: bool = False
+    auto_promote: bool = False
     preview: bool = False
     mix: bool = False
     auto_branch: bool | None = None

@@ -102,6 +102,9 @@ def register(w, file, category, title, source, license="", existing=(), **kwargs
             "illustrations",
             "characters",
             "expressions",
+            "facial-expressions",
+            "mouth-sprites",
+            "scenes",
             "backgrounds",
             "props",
             "overlays",
@@ -117,20 +120,7 @@ def register(w, file, category, title, source, license="", existing=(), **kwargs
     name_prefix = kwargs.pop("name_prefix", "")
     name_take = kwargs.pop("take", None)
     name_dt = kwargs.pop("dt", None)
-    if rel_override:
-        rel = rel_override
-    else:
-        rel = naming.canonical_asset_relpath(
-            category,
-            kind,
-            title or Path(file).stem,
-            file.suffix.lower(),
-            dt=name_dt,
-            workspace_root=w.root,
-            existing_paths=(a.path for a in existing),
-            prefix=name_prefix,
-            take=name_take,
-        )
+    name_context = {k: kwargs.pop(k, "") for k in ("project_title", "char_slug", "scene_slug")}
     if kind == "image":
         with Image.open(file) as im:
             kwargs.setdefault("parameters", {}).update(
@@ -152,6 +142,7 @@ def register(w, file, category, title, source, license="", existing=(), **kwargs
         rel = reuse.path
     else:
         with w.mutex, w.lock():
+            rel = rel_override
             if not rel_override:
                 rel = naming.canonical_asset_relpath(
                     category,
@@ -163,11 +154,15 @@ def register(w, file, category, title, source, license="", existing=(), **kwargs
                     existing_paths=(a.path for a in existing),
                     prefix=name_prefix,
                     take=name_take,
+                    **name_context,
                 )
             dest = w.path(rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if Path(file).resolve() != dest.resolve():
-                shutil.copyfile(file, dest)
+                if dest.exists() and filehash(dest) != checksum:
+                    raise StudioError("Đường dẫn tài nguyên đã có nội dung khác.")
+                if not dest.exists():
+                    shutil.copyfile(file, dest)
     return Asset(
         id=ident,
         title=title,
@@ -180,6 +175,31 @@ def register(w, file, category, title, source, license="", existing=(), **kwargs
         license=license,
         **kwargs,
     )
+
+
+STYLE_NEGATIVE_VERSION = "1"
+STYLE_NEGATIVES = ("no photorealism, no semi-realistic painterly oil rendering, no 3D CGI, "
+                   "no chibi, no embedded text/captions/watermarks")
+
+
+def visual_style_prompt(c, chapter, prompt):
+    rules = dict.fromkeys(filter(None, (c.metadata.visual_style, chapter.style, c.metadata.visual_quality)))
+    return "\n".join([prompt, f"Canonical style_id: {c.metadata.style_id or '(unassigned)'}",
+                      *rules, "Mandatory visual constraints: " + STYLE_NEGATIVES])
+
+
+def reference_provenance(w, assets, ids, style_id):
+    images = {a.id: a for a in assets if a.kind == "image" and available(a)}
+    provenance = []
+    for ident in ids:
+        a = images.get(ident)
+        if not a or not w.asset_path(a).is_file() or filehash(w.asset_path(a)) != a.sha256:
+            raise StudioError("Ảnh tham chiếu không hợp lệ: " + ident)
+        reference_style = a.parameters.get("style_id")
+        if style_id and reference_style and reference_style != style_id:
+            raise StudioError("Ảnh tham chiếu không cùng phong cách: " + ident)
+        provenance.append({"asset_id": a.id, "path": a.path, "sha256": a.sha256})
+    return provenance
 
 
 def dependencies(c):
@@ -206,6 +226,7 @@ def dependencies(c):
             if c.metadata.visual_quality
             else fingerprint(ch.style or c.metadata.visual_style)
         )
+        values["style-lock:" + cid] = fingerprint(visual_style_prompt(c, ch, ""))
         for shot in ch.storyboard:
             details = [shot.description, shot.prompt]
             if shot.beat_id or shot.line_id or shot.references:
@@ -245,12 +266,42 @@ def dependencies(c):
 
 
 def available(asset):
-    return asset.parameters.get("lifecycle_status") not in ("candidate", "rejected", "superseded")
+    return asset.parameters.get("lifecycle_status") not in ("candidate", "rejected", "superseded", "failed", "generating")
 
 
 def selected_speech(content):
     return {(a.chapter_id, a.line_id): a for a in content.assets
             if a.line_id and a.kind == "audio" and available(a)}
+
+
+def target_asset_id(c, target, category):
+    """Read the live slot, including assignments made by imports or timeline edits."""
+    cid, sid = target.get("chapter_id", ""), target.get("segment_id", "")
+    ch = c.chapters.get(cid)
+    if ch is None or (sid and not any(s.id == sid for s in ch.segments)):
+        raise StudioError("Phân đoạn đã thay đổi.")
+    if target.get("shot_id"):
+        shot = next((sh for sh in ch.storyboard if sh.id == target["shot_id"] and (not sid or sh.segment_id == sid)), None)
+        if shot is None:
+            raise StudioError("Cảnh quay đã thay đổi.")
+        return shot.asset_id or next((cl.asset_id for cl in ch.timeline.clips
+                                      if cl.shot_id == shot.id and cl.track == "V1" and cl.asset_id), "")
+    if target.get("profile_id"):
+        profile = next((p for p in c.characters + c.backgrounds if p.id == target["profile_id"]), None)
+        if profile is None:
+            raise StudioError("Hồ sơ đã thay đổi.")
+        eligible = {a.id for a in c.assets if a.category == category and available(a)}
+        return next((i for i in reversed(profile.references) if i in eligible), "")
+    if target.get("line_id"):
+        if not any(l.id == target["line_id"] for s in ch.segments if (not sid or s.id == sid) for l in s.lines):
+            raise StudioError("Dòng thoại đã thay đổi.")
+        take = selected_speech(c).get((cid, target["line_id"]))
+        return take.id if take else next((cl.asset_id for cl in ch.timeline.clips
+                                          if cl.track in ("A1", "A2") and cl.line_id == target["line_id"]
+                                          and cl.asset_id), "")
+    return next((a.id for a in reversed(c.assets) if available(a) and a.chapter_id == cid
+                 and a.segment_id == sid and a.category == category and not a.parameters.get("shot_id")
+                 and not a.parameters.get("profile_id")), "")
 
 
 def timing_hash(c, cid):
@@ -687,6 +738,7 @@ def _generate_assets(job, req, worker, made, changed_paths):
     mode = req["media"]
     provider = req["provider"]
     current = dependencies(c)
+    regenerate = req.get("force") or req.get("candidate_only")
     if provider == "google":
         raise StudioError("API trả phí bị khóa. Chưa xác nhận được gói miễn phí.")
     elif (
@@ -786,7 +838,7 @@ def _generate_assets(job, req, worker, made, changed_paths):
                 present
                 and not outdated
                 and not (
-                    req.get("force") or req.get("prompt") or req.get("reference_ids")
+                    regenerate or req.get("prompt") or req.get("reference_ids")
                 )
             ):
                 continue
@@ -821,6 +873,7 @@ def _generate_assets(job, req, worker, made, changed_paths):
                 if shot and (shot.line_id or shot.beat_id)
                 else f"visual:{cid}:{s.id}",
                 "style:" + cid,
+                "style-lock:" + cid,
                 *["profile-traits:" + k for k in s.characters + s.backgrounds],
             ]
         )
@@ -849,28 +902,27 @@ def _generate_assets(job, req, worker, made, changed_paths):
         references = list(dict.fromkeys(references))[:3 if provider == "agy" else 4]
         keys.extend("asset:" + aid for aid in references)
         deps = {k: current[k] for k in keys if k in current}
-        old = next(
-            (
-                a
-                for a in reversed(assets)
-                if a.chapter_id == cid
-                and a.segment_id == s.id
-                and (
-                    (l and a.line_id == l.id)
-                    or (
-                        not l
-                        and a.category == req.get("category", "illustrations")
-                        and a.parameters.get("shot_id", "") == (shot.id if shot else "")
-                        and a.parameters.get("profile_id", "")
-                        == (profile.id if profile else "")
-                    )
-                )
-            ),
-            None,
-        )
+        category = l.kind if l else req.get("category", "illustrations")
+        target = dict(chapter_id=cid, segment_id=s.id, shot_id=shot.id if shot else "",
+                      profile_id=profile.id if profile else "", line_id=l.id if l else "")
+        expected = target_asset_id(c, target, category)
+        target["replaces_asset_id"] = expected
+        old = next((a for a in assets if a.id == expected), None)
+
+        def attach(project, content):
+            current_id = target_asset_id(content, target, category)
+            isolated = (req.get("candidate_only") or current_id != expected
+                        or (current_id and not req.get("auto_promote")))
+            if isolated:
+                a.parameters.update(lifecycle_status="candidate", candidate_target=target.copy())
+            content.assets.append(a)
+            if not isolated:
+                from .lifecycle import attach_target
+                attach_target(content, a, target)
+
         if (
             not l
-            and not req.get("force")
+            and not regenerate
             and not req.get("prompt")
             and not req.get("reference_ids")
         ):
@@ -948,6 +1000,9 @@ def _generate_assets(job, req, worker, made, changed_paths):
                         + prompt
                     )
             metadata = {}
+            if not l:
+                dispatch_prompt = visual_style_prompt(c, c.chapters[cid], prompt)
+                provenance = reference_provenance(w, assets, references, c.metadata.style_id)
             alignment = {}
             signature = ""
             if l:
@@ -979,12 +1034,12 @@ def _generate_assets(job, req, worker, made, changed_paths):
                 )
             if (
                 old
-                and not req.get("force")
+                and not regenerate
                 and not stale(old, current)
                 and w.asset_path(old).is_file()
                 and filehash(w.asset_path(old)) == old.sha256
             ):
-                if old.source in ("import", "flow") and (
+                if old.source in ("import", "flow") and not req.get("prompt") and not req.get("reference_ids") and (
                     not shot or shot.asset_id == old.id
                 ):
                     continue
@@ -1030,9 +1085,11 @@ def _generate_assets(job, req, worker, made, changed_paths):
                         ),
                     )
                     a.parameters["supersedes"] = old.id if old else ""
-                    w.mutate(lambda p, c: c.assets.append(a), changed_paths=changed_paths)
+                    a.parameters.pop("candidate_target", None)
+                    w.mutate(attach, changed_paths=changed_paths)
                     changed_paths.add(a.path)
-                    assets.append(a)
+                    if available(a):
+                        assets.append(a)
                     made.append(a.id)
                     continue
                 if l.direction is not None:
@@ -1059,14 +1116,6 @@ def _generate_assets(job, req, worker, made, changed_paths):
             elif provider in ("codex", "agy"):
                 from . import native
 
-                refs = [
-                    a
-                    for aid in references
-                    for a in assets
-                    if a.id == aid and a.kind == "image"
-                ]
-                if len(refs) != len(references):
-                    raise StudioError("Ảnh tham chiếu không hợp lệ.")
                 key = fingerprint(
                     [
                         cid,
@@ -1095,11 +1144,11 @@ def _generate_assets(job, req, worker, made, changed_paths):
                     native.check_quota(native.subscription_limits())
                 job.check()
                 w.mutate(reserve, changed_paths=changed_paths)
-                paths = [w.asset_path(a) for a in refs]
+                paths = [w.path(ref["path"]) for ref in provenance]
                 if provider == "agy":
-                    cache, metadata = native.agy_image(job, cache, prompt, paths)
+                    cache, metadata = native.agy_image(job, cache, dispatch_prompt, paths)
                 else:
-                    metadata = native.image(job, cache, prompt, paths)
+                    metadata = native.image(job, cache, dispatch_prompt, paths)
             else:
                 with Image.open(APP / "frontend/public/art/corridor.webp") as im:
                     width, height = im.size
@@ -1108,6 +1157,9 @@ def _generate_assets(job, req, worker, made, changed_paths):
                         (1280, 720)
                     ).save(cache)
             job.check()
+            if not l:
+                metadata.update(style_id=c.metadata.style_id, style_negative_version=STYLE_NEGATIVE_VERSION,
+                                reference_provenance=provenance, dispatch_prompt=dispatch_prompt)
             a = register(
                 w,
                 cache,
@@ -1118,6 +1170,9 @@ def _generate_assets(job, req, worker, made, changed_paths):
                 segment_id=s.id,
                 line_id=l.id if l else "",
                 deps=deps,
+                project_title=p.title,
+                char_slug=profile.name if profile and category == "characters" else "",
+                scene_slug=s.id if category == "illustrations" and shot else "",
                 parameters={
                     "model": req.get("model", ""),
                     "prompt": prompt,
@@ -1131,51 +1186,10 @@ def _generate_assets(job, req, worker, made, changed_paths):
                 },
             )
 
-            def attach(project, content):
-                content.assets.append(a)
-                if profile:
-                    attached = next(
-                        (
-                            x
-                            for x in content.characters + content.backgrounds
-                            if x.id == profile.id
-                        ),
-                        None,
-                    )
-                    if attached:
-                        attached.references.append(a.id)
-                if shot:
-                    attached = next(
-                        (
-                            x
-                            for x in content.chapters[cid].storyboard
-                            if x.id == shot.id
-                        ),
-                        None,
-                    )
-                    if attached:
-                        attached.asset_id = a.id
-                    for clip in content.chapters[cid].timeline.clips:
-                        if clip.shot_id == shot.id:
-                            clip.asset_id = a.id
-                if old and not shot:
-                    for clip in content.chapters[cid].timeline.clips:
-                        if (
-                            clip.asset_id == old.id
-                            and clip.segment_id == s.id
-                            and (not l or clip.line_id == l.id)
-                        ):
-                            clip.asset_id = a.id
-                    for other_shot in content.chapters[cid].storyboard:
-                        if (
-                            other_shot.asset_id == old.id
-                            and other_shot.segment_id == s.id
-                        ):
-                            other_shot.asset_id = a.id
-
             w.mutate(attach, changed_paths=changed_paths)
             changed_paths.add(a.path)
-            assets.append(a)
+            if available(a):
+                assets.append(a)
             made.append(a.id)
         finally:
             cache.unlink(missing_ok=True)
@@ -1183,6 +1197,7 @@ def _generate_assets(job, req, worker, made, changed_paths):
 
 def obsolete(c):
     used = {cl.asset_id for ch in c.chapters.values() for cl in ch.timeline.clips}
-    used.update(sh.asset_id for ch in c.chapters.values() for sh in ch.storyboard)
+    used.update(i for ch in c.chapters.values() for sh in ch.storyboard for i in (sh.asset_id, *sh.references))
+    used.update(i for profile in c.characters + c.backgrounds for i in profile.references)
     return ({a.parameters.get("supersedes") for a in c.assets if available(a)}
             | {a.id for a in c.assets if not available(a)}) - used

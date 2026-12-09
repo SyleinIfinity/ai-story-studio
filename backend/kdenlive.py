@@ -179,18 +179,16 @@ def _ensure_retained_composition(
     comp_dir = w.path("editing/compositions")
     comp_dir.mkdir(parents=True, exist_ok=True)
     # Content-addressed check: reuse existing composition with matching sha256 if already retained.
-    import hashlib
+    from .media import filehash
 
-    h = hashlib.sha256(animated_cache_path.read_bytes()).hexdigest()[:12]
-    stem_label = (shot.description if shot and shot.description else clip.shot_id or clip.id)[:48]
-    tag_hint = f"shot-{stem_label}-{h[:6]}"
+    checksum = filehash(animated_cache_path)
+    size = animated_cache_path.stat().st_size
     for existing in comp_dir.glob("*.mp4"):
-        if h[:6] in existing.name:
-            if hashlib.sha256(existing.read_bytes()).hexdigest()[:12] == h:
-                return existing.relative_to(w.root).as_posix()
+        if existing.stat().st_size == size and filehash(existing) == checksum:
+            return existing.relative_to(w.root).as_posix()
 
     fname = naming.semantic_filename(
-        tag_hint,
+        (shot.description if shot and shot.description else clip.shot_id or clip.id),
         ".mp4",
         dt=dt,
         directory=comp_dir,
@@ -316,7 +314,8 @@ def export_project(
     total_frames = max(1, _ms_to_frames(total_ms, fps))
     last_frame = total_frames - 1
 
-    assets_by_id = {a.id: a for a in c.assets}
+    from .media import available
+    assets_by_id = {a.id: a for a in c.assets if available(a)}
     chapter_ids = req.get("chapter_ids") or [req["chapter_id"]]
     shots_by_id = {}
     segments_by_id = {}

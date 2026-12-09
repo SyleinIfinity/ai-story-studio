@@ -6,7 +6,7 @@ import wave
 
 import pytest
 from pydantic import ValidationError
-from backend import captions, media, timeline, vieneu
+from backend import captions, lifecycle, media, timeline, vieneu
 from backend.models import Asset, Beat, Chapter, Clip, Line, Segment, Shot, Voice
 from backend.storage import StudioError, Waiting, Workspace
 from backend.tasks import Job
@@ -264,6 +264,8 @@ def test_unrelated_beat_retains_accepted_illustration(scene):
     w.mutate(revise)
     result = media.generate(Job(w, "media", {}), {**req, "shot_filter": "outdated"})
     assert len(result["assets"]) == 1
+    assert [s.asset_id for s in w.load()[1].chapters[cid].storyboard] == first
+    lifecycle.promote_candidate(w, result["assets"][0])
     _, c, _ = w.load()
     assert [s.asset_id for s in c.chapters[cid].storyboard] == [
         first[0],

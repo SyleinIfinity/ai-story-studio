@@ -34,7 +34,10 @@ CATEGORY_DIRS: dict[str, str] = {
     "music": "audio/music",
     "mixes": "audio/mixes",
     "characters": "visual/characters",
-    "expressions": "visual/expressions",
+    "expressions": "visual/animation/facial-expressions",
+    "facial-expressions": "visual/animation/facial-expressions",
+    "mouth-sprites": "visual/animation/mouth-sprites",
+    "scenes": "visual/scenes",
     "backgrounds": "visual/backgrounds",
     "illustrations": "visual/illustrations",
     "props": "visual/props",
@@ -72,6 +75,7 @@ STABLE_DOCUMENT_PATHS = frozenset(
         "editing/render-settings.json",
         "editing/production-requests.json",
         "visual/style.json",
+        "output/bundle-manifest.json",
     }
 )
 
@@ -142,6 +146,43 @@ def normalize_ext(ext: str) -> str:
     return cleaned if cleaned.startswith(".") else "." + cleaned
 
 
+_NOISE = set(CATEGORY_DIRS) | {
+    "agy", "codex", "gemini", "vieneu", "ffmpeg", "generated", "new", "fixed",
+    "updated", "final", "visual", "animation",
+}
+_NOISE_PHRASES = ("tham-chieu", "2d-cartoon", "anh-bia", "mouth-sprites", "facial-expressions",
+                  "sound-effects")
+_ID = re.compile(r"s\d+(?:-(?:sh|l)\d+)?|t\d+")
+_STABLE_NAMES = {Path(path).name for path in STABLE_DOCUMENT_PATHS}
+
+
+def compact_slug(content: str, *, project_title: str = "", max_len: int = 21,
+                 fallback: str = "tai-nguyen") -> str:
+    """Prefer subject names and production IDs when shortening a media label."""
+    # A label copied from an allocated media filename may include its sequence and timestamp.
+    content = re.sub(r"(?:-\d{2,})?-\d{2}h\d{2}-\d{2}-\d{2}-\d{4}(?:\.[a-z0-9]+)?$", "", content, flags=re.I)
+    raw = slugify_vn(content, max_len=max(len(content) * 2, 64), fallback="")
+    for phrase in _NOISE_PHRASES:
+        raw = re.sub(rf"(?<![^-]){phrase}(?![^-])", "", raw)
+    parts = [word for word in raw.split("-") if word and word not in _NOISE
+             and not re.fullmatch(r"v\d+", word)]
+    title = slugify_vn(project_title, max_len=max(64, len(project_title) * 2), fallback="").split("-")
+    start = next((i for i, word in enumerate(parts) if not _ID.fullmatch(word)
+                  and not re.fullmatch(r"(sh|l)\d+", word)), len(parts))
+    if parts[start:start + len(title)] == title:
+        del parts[start:start + len(title)]
+    units = re.findall(r"s\d+-(?:sh|l)\d+(?=-|$)|[^-]+", "-".join(parts))
+    def priority(i):
+        word = units[i]
+        return (0 if _ID.fullmatch(word) else 1 if word in {"long", "nuong", "me", "cha"} else 2, i)
+
+    chosen = []
+    for i in sorted(range(len(units)), key=priority):
+        if len(chosen) < 5 and sum(len(units[j]) + 1 for j in chosen) + len(units[i]) <= max_len:
+            chosen.append(i)
+    return "-".join(units[i] for i in sorted(chosen)) or slugify_vn(fallback, max_len=max_len)[:max_len]
+
+
 def semantic_filename(
     content: str,
     ext: str,
@@ -151,16 +192,28 @@ def semantic_filename(
     directory: Path | None = None,
     max_stem_len: int = 64,
     fallback: str = "tai-nguyen",
+    project_title: str = "",
 ) -> str:
     """Generate a collision-free semantic filename: noi-dung-HHhMM-DD-MM-YYYY.ext.
 
     When a collision occurs within the same minute, appends -02, -03, ... BEFORE
     the timestamp (e.g. s01-shot-04-bon-cai-bong-02-10h30-09-12-2026.png).
     """
-    slug = slugify_vn(content, max_len=max_stem_len, fallback=fallback)
     stamp = format_timestamp(dt)
     dot_ext = normalize_ext(ext)
 
+    basename = Path(content).name
+    if (basename in _STABLE_NAMES or re.fullmatch(r".+\.kdenlive\{[^{}]+\}\.ass", basename)) and basename.endswith(dot_ext) and dot_ext:
+        return basename
+    budget = max(1, 45 - len(stamp) - len(dot_ext) - 1)
+    slug = compact_slug(content, max_len=min(max_stem_len, max(1, budget - 3)), fallback=fallback,
+                        project_title=project_title)
+    # Existing shot-number labels are externally referenced by their exact spelling.
+    legacy = slugify_vn(content)
+    if re.fullmatch(r"s\d+-shot-\d+(?:-[a-z0-9]+){1,3}", legacy) and len(legacy) <= min(max_stem_len, budget) and all(
+        word not in _NOISE and not re.fullmatch(r"v\d+", word) for word in legacy.split("-")
+    ):
+        slug = legacy
     taken = {Path(name).name.lower() for name in (existing_names or ())}
     if directory is not None and directory.is_dir():
         for entry in directory.iterdir():
@@ -189,26 +242,40 @@ def canonical_asset_relpath(
     existing_paths: Iterable[str] | None = None,
     prefix: str = "",
     take: int | None = None,
+    project_title: str = "",
+    char_slug: str = "",
+    scene_slug: str = "",
     max_stem_len: int = 64,
 ) -> str:
     """Return a canonical workspace-relative path for a media asset."""
+    ext = normalize_ext(ext)
+    original = Path(title)
+    stable_name = original.name in _STABLE_NAMES or re.fullmatch(r".+\.kdenlive\{[^{}]+\}\.ass", original.name)
+    if stable_name and ext and original.suffix.lower() == ext and not original.is_absolute() and ".." not in original.parts:
+        return original.as_posix()
     base_dir = CATEGORY_DIRS.get(category)
+    if category == "characters" and char_slug:
+        base_dir += "/" + slugify_vn(char_slug)
+    if category in ("scenes", "illustrations") and scene_slug:
+        base_dir = "visual/scenes/" + slugify_vn(scene_slug)
     if not base_dir:
         base_dir = ("audio/" if kind == "audio" else "visual/") + slugify_vn(
             category, max_len=32, fallback="misc"
         )
 
+    if ext and title.lower().endswith(ext):
+        title = Path(title).stem
     parts = []
     if prefix:
         parts.append(prefix)
     clean_title = title or category
     # Avoid duplicating prefix if already present at the start of title.
-    if prefix and slugify_vn(clean_title).startswith(slugify_vn(prefix)):
+    if prefix and (slugify_vn(clean_title) + "-").startswith(slugify_vn(prefix) + "-"):
         parts = [clean_title]
     else:
         parts.append(clean_title)
     if take is not None and take >= 1:
-        parts.append(f"take-{take:02d}")
+        parts.append(f"t{take:02d}")
     label = " ".join(p for p in parts if p)
 
     folder = (workspace_root / base_dir) if workspace_root is not None else None
@@ -224,7 +291,7 @@ def canonical_asset_relpath(
         existing_names=dir_existing,
         directory=folder,
         max_stem_len=max_stem_len,
-        fallback=slugify_vn(category, max_len=24, fallback="tai-nguyen"),
+        project_title=project_title,
     )
     return f"{base_dir}/{filename}"
 

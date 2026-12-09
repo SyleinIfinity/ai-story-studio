@@ -356,6 +356,7 @@ def migrate_workspace(
                         workspace_root=resolved,
                         existing_paths=taken_paths,
                         prefix=prefix,
+                        project_title=proj.title,
                         max_stem_len=58,
                     )
                     new_fp = w.path(new_rel)

@@ -43,6 +43,9 @@ def prepare(w, c, req, *, quote=False):
         "illustrations",
         "characters",
         "expressions",
+        "facial-expressions",
+        "mouth-sprites",
+        "scenes",
         "backgrounds",
         "props",
         "overlays",
@@ -60,7 +63,7 @@ def prepare(w, c, req, *, quote=False):
     profile = profiles.get(req.profile_id)
     if req.profile_id and not profile:
         raise StudioError("Hồ sơ không còn trong dự án.")
-    images = {a.id: a for a in c.assets if a.kind == "image"}
+    images = {a.id: a for a in c.assets if a.kind == "image" and media.available(a)}
     segments = [s for s in ch.segments if not req.segment_id or s.id == req.segment_id]
     new = []
     deps = media.dependencies(c)
@@ -104,7 +107,7 @@ def prepare(w, c, req, *, quote=False):
             existing = [
                 a
                 for a in c.assets
-                if a.kind == req.medium
+                if media.available(a) and a.kind == req.medium
                 and a.source != "mock"
                 and (
                     a.id == (shot.asset_id if shot else "")
@@ -163,6 +166,7 @@ def prepare(w, c, req, *, quote=False):
             keys = [
                 f"visual:{req.chapter_id}:{segment.id}",
                 "style:" + req.chapter_id,
+                "style-lock:" + req.chapter_id,
                 *([f"shot:{req.chapter_id}:{shot.id}"] if shot else []),
                 *["profile-traits:" + p.id for p in people],
                 *["asset:" + a for a in refs],
@@ -179,7 +183,10 @@ def prepare(w, c, req, *, quote=False):
                     status="pending",
                     estimate=req.estimate,
                     actual=None,
-                    prompt=prompt,
+                    prompt=media.visual_style_prompt(c, ch, prompt),
+                    style_id=c.metadata.style_id,
+                    style_negative_version=media.STYLE_NEGATIVE_VERSION,
+                    reference_provenance=media.reference_provenance(w, images.values(), refs, c.metadata.style_id),
                     references=refs,
                     deps={k: deps[k] for k in keys if k in deps},
                     asset_id="",
@@ -232,6 +239,32 @@ def settle(w, c, ident, actual, file=None, license=""):
             or media.probe(file)[0] != kind
         ):
             raise StudioError("Tệp hoặc đích nhập không khớp yêu cầu.")
+        existing_active = ""
+        if shot and shot.asset_id:
+            existing_active = shot.asset_id
+        elif profile and not shot:
+            eligible = {x.id for x in c.assets if x.category == category and media.available(x)}
+            existing_active = next((i for i in reversed(profile.references) if i in eligible), "")
+        isolate = bool(existing_active)
+        params = dict(
+            **{k: row[k] for k in ("style_id", "style_negative_version", "reference_provenance") if k in row},
+            request_id=ident,
+            prompt=row["prompt"],
+            references=row["references"],
+            shot_id=shot_id,
+            profile_id=pid,
+            version=1,
+        )
+        if isolate:
+            params["lifecycle_status"] = "candidate"
+            params["candidate_target"] = {
+                "chapter_id": cid,
+                "segment_id": sid,
+                "shot_id": shot_id,
+                "profile_id": pid,
+                "line_id": "",
+                "replaces_asset_id": existing_active,
+            }
         a = media.register(
             w,
             file,
@@ -241,30 +274,26 @@ def settle(w, c, ident, actual, file=None, license=""):
             license,
             chapter_id=cid,
             segment_id=sid,
-            parameters=dict(
-                request_id=ident,
-                prompt=row["prompt"],
-                references=row["references"],
-                shot_id=shot_id,
-                profile_id=pid,
-                version=1,
-            ),
+            char_slug=profile.name if profile and category == "characters" else "",
+            scene_slug=sid if shot and category in ("scenes", "illustrations") else "",
+            parameters=params,
             deps=row["deps"],
         )
         c.assets.append(a)
-        if profile:
-            profile.references.append(a.id)
-        if shot:
-            shot.asset_id = a.id
-            if kind == "video":
-                shot.method = "video"
-            elif shot.method == "video":
-                shot.method = "motion"
-            for clip in ch.timeline.clips:
-                if clip.track == "V1" and clip.shot_id == shot_id:
-                    clip.asset_id = a.id
-                    if kind == "video":
-                        clip.effect = "none"
+        if not isolate:
+            if profile:
+                profile.references.append(a.id)
+            if shot:
+                shot.asset_id = a.id
+                if kind == "video":
+                    shot.method = "video"
+                elif shot.method == "video":
+                    shot.method = "motion"
+                for clip in ch.timeline.clips:
+                    if clip.track == "V1" and clip.shot_id == shot_id:
+                        clip.asset_id = a.id
+                        if kind == "video":
+                            clip.effect = "none"
         row["asset_id"] = a.id
     row["status"] = "accepted" if file else "rejected"
     row["actual"] = actual

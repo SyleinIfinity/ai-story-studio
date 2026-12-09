@@ -119,31 +119,55 @@ def _describe_dep(dep_key: str) -> tuple[str, str]:
     )
 
 
-def _sprite_dir_digest(root: Path | None, sprite_dir: str) -> str:
+def _sprite_dir_digest(root: Path, sprite_dir: str) -> str:
     if not sprite_dir:
         return ""
-    p = Path(sprite_dir)
-    if not p.is_absolute():
-        if root is None:
-            return sprite_dir
-        p = (root / p).resolve()
-    if not p.is_dir():
-        return sprite_dir
-    entries = []
-    for f in sorted(p.rglob("*")):
-        if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".json"):
-            entries.append((f.relative_to(p).as_posix(), media.filehash(f)))
-    return fingerprint(entries)
+    pack = (root / sprite_dir).resolve()
+    if not pack.is_dir():
+        return "missing"
+    hashes = {path.resolve(): media.filehash(path) for path in pack.rglob("*")
+              if path.is_file() and path.suffix.lower() == ".png"}
+    referenced = set()
+
+    def semantic(value, base):
+        if isinstance(value, dict):
+            return {key: semantic(value[key], base) for key in sorted(value)
+                    if key not in {"path", "directory"} and not key.endswith(("_dir", "_path"))}
+        if isinstance(value, list):
+            return [semantic(item, base) for item in value]
+        if isinstance(value, str) and value.lower().endswith(".png"):
+            path = (base / value).resolve()
+            referenced.add(path)
+            sha = hashes.get(path)
+            if sha is None and path.is_relative_to(root) and path.is_file():
+                sha = media.filehash(path)
+            return {"sha256": sha or "missing"}
+        return value
+
+    manifests = [semantic(read_json(path), path.parent) for path in pack.rglob("*.json")]
+    # Unassigned PNGs have no rendering role. Their bytes and multiplicity still matter.
+    remaining = sorted(("unassigned", sha) for path, sha in hashes.items() if path not in referenced)
+    return fingerprint([sorted(fingerprint(m) for m in manifests), remaining])
 
 
-def build_fingerprints(c, root: Path | None = None) -> dict[str, str]:
+def audio_mix_duration(timeline):
+    end_ms = max((cl.start_ms + cl.duration_ms for cl in timeline.clips
+                  if cl.enabled and cl.track not in timeline.muted), default=0)
+    return fingerprint(end_ms + timeline.ending_hold_ms)
+
+
+def build_fingerprints(c, *, root: Path) -> dict[str, str]:
     """Deterministic production-input fingerprints (strictly excluding docs/Git/quota/logs)."""
     values = media.dependencies(c)
     sprite_hash = _sprite_dir_digest(root, c.metadata.animation_profile.mouth_sprite_dir)
+    profile = c.metadata.animation_profile.model_dump()
+    # Keep historical fingerprints for projects without a sprite pack.
+    if profile["mouth_sprite_dir"]:
+        del profile["mouth_sprite_dir"]
     values["animation-profile"] = fingerprint(
         {
             "style_id": c.metadata.style_id,
-            "animation_profile": c.metadata.animation_profile.model_dump(),
+            "animation_profile": profile,
             "sprite_bytes": sprite_hash,
         }
     )
@@ -197,6 +221,7 @@ def build_fingerprints(c, root: Path | None = None) -> dict[str, str]:
         values[f"visual-edit:{cid}"] = fingerprint(
             {"clips": v_clips, "muted": [t for t in tl.muted if t.startswith("V")], "ending_hold_ms": tl.ending_hold_ms}
         )
+        values[f"audio-mix-duration:{cid}"] = audio_mix_duration(tl)
         values[f"audio-mix:{cid}"] = fingerprint(
             {
                 "clips": a_clips,
@@ -219,7 +244,7 @@ def build_fingerprints(c, root: Path | None = None) -> dict[str, str]:
                     "shot_facing": sh.shot_facing,
                     "emotion_valence": sh.emotion_valence,
                     "focus_lighting_strength": sh.focus_lighting_strength,
-                    "profile": c.metadata.animation_profile.model_dump(),
+                    "profile": profile,
                     "sprite_bytes": sprite_hash,
                 }
             )
@@ -230,7 +255,7 @@ def build_fingerprints(c, root: Path | None = None) -> dict[str, str]:
     return values
 
 
-def bundle_input_fingerprints(c, chapter_ids: list[str], root: Path | None = None) -> dict[str, str]:
+def bundle_input_fingerprints(c, chapter_ids: list[str], *, root: Path) -> dict[str, str]:
     """Return the exact deterministic dependency map for a final 4-file output bundle."""
     all_fp = build_fingerprints(c, root=root)
     needed: dict[str, str] = {}
@@ -295,7 +320,7 @@ def _approval_state(a, generating_ids: set[str] | None = None) -> str:
 
 def evaluate_assets(w, c, *, generating_ids: set[str] | None = None) -> dict[str, dict[str, Any]]:
     """Evaluate Freshness, Integrity, Approval, and Transitive Stale Reasons for every asset."""
-    current = build_fingerprints(c)
+    current = build_fingerprints(c, root=w.root)
     by_id = {a.id: a for a in c.assets}
     archived = media.obsolete(c)
 

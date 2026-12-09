@@ -251,6 +251,8 @@ def build(p, c, cid, audio_only=False):
                 cl.start_ms = last
                 cl.duration_ms = duration
             source = next((a for a in c.assets if a.id == shot.asset_id), None)
+            if source and not available(source):
+                raise StudioError("Cảnh sử dụng tài nguyên chưa được duyệt.")
             if shot.method == "video" and (not source or source.kind != "video"):
                 raise StudioError(
                     "Cảnh chuyển động AI cần tệp video. Hãy nhập clip hoặc chọn ảnh minh họa."
@@ -309,7 +311,7 @@ def build(p, c, cid, audio_only=False):
 
 def blockers(w, c, cid):
     ch = c.chapters[cid]
-    assets = {a.id: a for a in c.assets}
+    assets = {a.id: a for a in c.assets if available(a)}
     failures = []
     for sh in ch.storyboard:
         if sh.asset_id not in assets and not any(
@@ -852,7 +854,7 @@ def _resolve_animated_shot_video(
         "height": height,
         "fps": fps,
         "crf": crf,
-        "profile": {**profile.model_dump(), "method": eff_method, "forbid_procedural_fallback": True},
+        "profile": {**profile.model_dump(exclude={"mouth_sprite_dir"}), "method": eff_method, "forbid_procedural_fallback": True},
         "sprite_hashes": pack["hashes"] if pack else {},
         "sprite_cfg": (
             {
@@ -956,7 +958,7 @@ def compile_render(w, c, req, tmp, animated_out=None):
         height = max(2, round(height * scale / 2) * 2)
     fps = setting.fps
     duration = total / 1000
-    assets = {a.id: a for a in c.assets}
+    assets = {a.id: a for a in c.assets if available(a)}
     args = [
         binary("ffmpeg"),
         "-nostdin",
@@ -1477,6 +1479,14 @@ def export_kdenlive(w, p, c, cid, req=None, out_relpath=None, subtitle_relpath=N
     return {**info, "validation": validation}
 
 
+def _mix_dependencies(c, chapter_ids, fingerprints, clips):
+    sources = {"asset:" + clip.asset_id for clip in clips if clip.track.startswith("A") and clip.asset_id}
+    deps = {k: v for k, v in fingerprints.items() if k in sources or k.startswith(("audio-mix:", "line:", "voice:"))}
+    for cid in chapter_ids:
+        deps[f"audio-mix-duration:{cid}"] = freshness.audio_mix_duration(c.chapters[cid].timeline)
+    return deps
+
+
 def render(job, req):
     w = job.w
     mix = req.get("mix", False)
@@ -1553,12 +1563,15 @@ def render(job, req):
                 peaks = re.findall(r"Peak_level=(-?[0-9.]+)", measure.read_text())
                 if peaks:
                     a.parameters["peak_db"] = float(peaks[-1])
-            current = freshness.build_fingerprints(c)
-            keys = ["timeline:" + k for k in chapter_ids]
-            keys += ["asset:" + clip.asset_id for clip in collected_clips if clip.asset_id]
-            if not mix:
+            if mix:
+                scoped = freshness.bundle_input_fingerprints(c, chapter_ids, root=w.root)
+                a.deps = _mix_dependencies(c, chapter_ids, scoped, collected_clips)
+            else:
+                current = freshness.build_fingerprints(c, root=w.root)
+                keys = ["timeline:" + k for k in chapter_ids]
+                keys += ["asset:" + clip.asset_id for clip in collected_clips if clip.asset_id]
                 keys += ["render-settings", "animation-profile"]
-            a.deps = {k: current[k] for k in keys if k in current}
+                a.deps = {k: current[k] for k in keys if k in current}
             w.mutate(lambda pr, co: co.assets.append(a))
             if (tmp / "captions.srt").exists():
                 sub_stem = Path(a.path).stem
@@ -1724,17 +1737,7 @@ def render(job, req):
                     "lifecycle_status": "approved",
                 },
             )
-            audio_asset_ids = {
-                cl.asset_id
-                for cl in collected_clips
-                if cl.track.startswith("A") and cl.asset_id
-            }
-            wav_asset.deps = {
-                k: v
-                for k, v in input_fps.items()
-                if k.startswith(("audio-mix:", "line:", "voice:"))
-                or (k.startswith("asset:") and k.split(":", 1)[1] in audio_asset_ids)
-            }
+            wav_asset.deps = _mix_dependencies(c, chapter_ids, input_fps, collected_clips)
 
             a = register(
                 w,

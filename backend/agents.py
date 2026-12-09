@@ -6,7 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .media import binary
+from .media import STYLE_NEGATIVES, available, binary
 from .models import Proposal, Session, Shot, now, uid
 from . import skills as skill_loader
 from .storage import (
@@ -276,6 +276,8 @@ def context(c, cid, seg, selection):
     clips = [cl for cl in ch.timeline.clips if not seg or cl.segment_id == seg]
     return dict(
         visual_style=ch.style or c.metadata.visual_style,
+        style_id=c.metadata.style_id,
+        prohibited_styles=STYLE_NEGATIVES,
         storyboard=[
             sh.model_dump() for sh in ch.storyboard if not seg or sh.segment_id == seg
         ][:16],
@@ -346,10 +348,12 @@ def context(c, cid, seg, selection):
                 "segment": a.segment_id,
                 "line": a.line_id,
                 "type": a.category,
+                "style_id": a.parameters.get("style_id"),
+                "sha256": a.sha256,
                 "duration_ms": a.duration_ms,
             }
             for a in c.assets
-            if a.chapter_id == cid and (not seg or a.segment_id == seg)
+            if available(a) and a.chapter_id == cid and (not seg or a.segment_id == seg)
         ][:80],
     )
 

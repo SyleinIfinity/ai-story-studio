@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NotRequired
 from uuid import uuid4
 from typing_extensions import TypedDict
 
@@ -35,6 +35,9 @@ Category = Literal[
     "music",
     "characters",
     "expressions",
+    "facial-expressions",
+    "mouth-sprites",
+    "scenes",
     "backgrounds",
     "illustrations",
     "props",
@@ -408,6 +411,9 @@ class FlowRequestRecord(TypedDict):
     deps: dict[str, str]
     asset_id: str
     attempt: Annotated[int, Field(ge=1)]
+    style_id: NotRequired[str]
+    style_negative_version: NotRequired[str]
+    reference_provenance: NotRequired[list[dict[str, str]]]
 
 
 class Production(Model):

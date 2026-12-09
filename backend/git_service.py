@@ -138,7 +138,7 @@ Workspace này là một dự án độc lập của **AI Story Studio** và s�
 
 ## 4. Phân công Agent & Chính sách miễn phí
 - **Antigravity (`provider="agy"`):** điều phối chính và tác nhân sáng tạo chính (kịch bản, thoại, nhân vật, đạo diễn hình ảnh, tạo ảnh, chỉ đạo diễn xuất giọng).
-- **Codex (`codex exec`):** ưu tiên cho tác vụ kỹ thuật/phát triển/kiểm thử khi hạn mức gói còn thoải mái (>~10%), và rà soát độc lập (`-s read-only`); không dùng để sinh hàng loạt media sáng tạo.
+- **Codex (`codex exec`):** ưu tiên cho tác vụ kỹ thuật/phát triển/kiểm thử/rà soát độc lập khi hạn mức cửa sổ giới hạn còn `>= 5%`. Khi rơi xuống `< 5%`, lưu checkpoint và hỏi người dùng xác nhận đăng nhập tài khoản Codex hợp lệ khác hay chuyển sang AGY; không dùng để sinh hàng loạt media sáng tạo.
 - **Công cụ cục bộ:** VieNeu-TTS, Faster-Whisper, Rhubarb Lip Sync, FFmpeg/FFprobe, Kdenlive/MLT.
 - **Chính sách miễn phí:** `useG1Credits=false`, không bật thanh toán, không mua thêm tín dụng, không vượt hạn mức, không bịa số liệu hạn mức.
 """

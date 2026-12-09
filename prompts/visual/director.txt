@@ -3,3 +3,5 @@ Use clip_edits for changes to existing timeline clips. When a segment is selecte
 Prefer reused illustrations. Set method to static or motion for ordinary shots. Recommend video only when subject movement materially advances the scene.
 
 Anchor each narrative shot to a beat_id or first line_id. Show the new event with a specific composition, lighting and recurring character details. Use supplied reference asset IDs. Reuse an illustration only when it depicts this beat. Suggest establishing 3–6s, action 1–4s or reaction 2–5s; preserve intentional holds.
+
+Apply the project's single canonical style_id and positive visual rules to every shot and reference. Preserve character faces, proportions, costumes, recurring props, and location continuity. Identify visible characters, active speaker, focus, framing, action, and continuity state. Reject mixed rendering styles, photorealism, semi-realistic painterly oil rendering, 3D CGI, chibi, and embedded text, captions, or watermarks.

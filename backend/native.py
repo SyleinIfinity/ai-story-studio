@@ -75,11 +75,13 @@ def check_quota(data):
     windows = [data.get(k) for k in ("primary", "secondary") if data.get(k)]
     if (
         not windows
-        or any(q.get("usedPercent", 100) >= 100 for q in windows)
+        or any(q.get("usedPercent", 100) > 95 for q in windows)
         or data.get("rateLimitReachedType")
         or data.get("spendControlReached")
     ):
-        raise Waiting("Hạn mức Codex chưa sẵn sàng. Chờ đặt lại trước khi tạo.")
+        raise Waiting(
+            "Hạn mức Codex dưới ngưỡng an toàn 5% hoặc chưa sẵn sàng. Hãy dùng tài khoản Codex hợp lệ khác, chuyển AGY hoặc chờ đặt lại."
+        )
 
 
 def image(job, path, prompt, refs):
@@ -151,7 +153,7 @@ def check_agy_quota():
     try:
         quota = agents.agy_quota()
         windows = [q for q in quota if q["group"] == "Gemini Models"]
-        if windows and all(0 < q["remaining"] <= 1 for q in windows):
+        if windows and all(0.05 <= q["remaining"] <= 1 for q in windows):
             return
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         pass
