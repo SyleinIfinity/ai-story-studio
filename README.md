@@ -1,15 +1,15 @@
 # AI Story Studio
 
-A Vietnamese, local-first desktop studio for turning written stories into voiced, illustrated, subtitled, and editable movies — without export paywalls or cloud billing.
+A Vietnamese, local-first, **general-purpose** desktop video production studio for creating narrative films, multi-episode series, educational/science explainers, documentaries, 9:16 vertical Shorts/Reels, and silent visual showcases — without export paywalls or cloud billing.
 
 ## Creator Mode (`Xưởng phim`) & Expert Mode (`Công cụ nâng cao`)
 
-AI Story Studio now opens by default in **Creator Mode (`Xưởng phim`)**, designed for non-technical storytellers:
-- **Home (`Phim của tôi`):** Start directly from a Vietnamese idea or short story, or open recent projects as visual film cards with honest export duration, draft-change status (`Có sửa mới`), and 1-click playback (`Xem phim`).
-- **Unified Movie Workspace:** Film-strip scene outline on the left, manifest-backed Theater player in the center (clearly distinguishing `Bản phim đã xuất` from `Khung hình cảnh`), inline line editing with active-take playback, contextual voice/shot inspector, human-readable AI proposal diff cards with 1-click Undo, friendly dated save-point history (`Bản lưu`), and one guide-driven primary action (`Hoàn thiện tự động` / `Cập nhật phần đã sửa`).
+AI Story Studio opens by default in **Creator Mode (`Xưởng phim`)**, designed for non-technical creators to produce complete multi-genre videos independently:
+- **Adaptive Home (`Phim của tôi`):** Start with 4 explicit intent modes (**`Từ ý tưởng`**, **`Từ kịch bản sẵn`**, **`Giải thích / Giáo dục`**, **`Video không lời`**) and native aspect ratios (**`16:9 Ngang`**, **`9:16 Dọc`**, **`1:1 Vuông`**), plus expandable style/narration/animation/duration controls. Idea prompts are stored cleanly for AI script development instead of being read aloud raw; educational briefs never invent fictional characters; silent videos skip TTS and lip-sync completely.
+- **Independent Movie Workspace:** Film-strip scene outline on the left, aspect-aware Theater player in the center (`16:9` / `9:16` / `1:1`), inline line editing with active-take playback, dedicated **Thiết lập** (`FilmSettingsModal`), **Giọng đọc** (`VoicesModal` with per-speaker VieNeu preset & auditioning), **Nhạc nền** (`SoundtrackModal` with local import or ambient synth + ducking), contextual Shot/Line Inspector (with AI image generation, instant Vietnamese editorial graphics, and local file replacement), human-readable AI proposal cards with 1-click Undo, friendly dated save-point history (`Bản lưu`), and single-primary-CTA hierarchy.
 - **Progressive Disclosure (`Công cụ nâng cao`):** One click switches cleanly to the full Expert Studio (Story, Audio, Video tabs, multitrack Timeline, facial rig controls, Google Flow queue, local Git tools, Kdenlive/OTIO export, and hardware diagnostics) while preserving active chapter and scene selection.
 
-See [PRODUCT.md](PRODUCT.md), [DESIGN.md](DESIGN.md), and [PROJECT_STATUS.md](PROJECT_STATUS.md) for product truth, visual system tokens, verified provider capabilities, test coverage, and known limitations.
+See [PRODUCT.md](PRODUCT.md), [DESIGN.md](DESIGN.md), [AGENTS.md](AGENTS.md), and [PROJECT_STATUS.md](PROJECT_STATUS.md) for product truth, visual system tokens, general-purpose adaptive architecture, verified provider capabilities, test coverage, and known limitations.
 
 ## Install and launch
 

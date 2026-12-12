@@ -1,7 +1,7 @@
 # AI Story Studio — Design System (`Creator Mode`)
 
 ## Visual World (Operate Mode — Screening-Room Film-Strip Workbench)
-Built for Vietnamese storytellers working on `1366×768`–`1920×1080` laptops in evening/low-light environments so dark neutral slate surfaces stay quiet behind warm cel-shaded 2D artwork.
+Built for Vietnamese creators working across `1024×768`–`1920×1080` laptops in evening/low-light environments so dark neutral slate surfaces stay quiet behind any visual style (2D illustration, realistic cinema stills, editorial infographics, or vertical 9:16 Shorts).
 
 ## Color Tokens (`frontend/src/creator/creator.css`)
 | Role | Token | Value | Usage |

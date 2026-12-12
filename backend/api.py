@@ -19,19 +19,28 @@ from filelock import FileLock, Timeout
 from pydantic import Field, ValidationError
 
 from . import compute, captions, flow, agents, freshness, git_service, kdenlive, lifecycle, lipsync, media, naming, story, tasks, timeline
-from . import guide, orchestrator, proposals, ux_errors
+from . import guide, orchestrator, proposals, ux_errors, visual_cards
 from .models import (
+    ASPECT_DIMENSIONS,
+    AnimationMode,
+    AspectRatio,
     Category,
     Chapter,
     ChapterRef,
+    Clip,
     Content,
+    ContentType,
     Id,
+    InputMode,
     Metadata,
     Model,
+    NarrationMode,
     Project,
     Proposal,
     Provider,
     Role,
+    VisualStylePreset,
+    Voice,
     VoiceDirection,
     uid,
 )
@@ -426,6 +435,10 @@ def open_project(req: Open):
     w = Workspace(root)
     try:
         return activate(w)
+    except Timeout:
+        raise StudioError(
+            "Dự án này đang được mở ở một cửa sổ khác. Hãy đóng cửa sổ kia trước khi mở lại."
+        )
     except (ValidationError, ValueError, OSError, KeyError, TypeError):
         if not w.path(".studio/versions").is_dir():
             raise
@@ -1701,21 +1714,60 @@ class QuickDraft(Model):
     idea: str | None = None
     manuscript: str | None = None
     text: str | None = None
+    content_type: ContentType = "story"
+    input_mode: InputMode | None = None
+    aspect_ratio: AspectRatio = "16:9"
+    narration_mode: NarrationMode | None = None
+    animation_mode: AnimationMode | None = None
+    visual_style_preset: VisualStylePreset = "auto"
+    target_duration_sec: int = Field(0, ge=0, le=36000)
     expected_revision: str | None = None
 
 
 @app.post("/api/work/project/quick-draft")
 def quick_draft(req: QuickDraft):
     text = req.manuscript or req.text or req.idea
+    if not req.grant:
+        w_cur = work()
+        _, c_cur, _ = w_cur.load()
+        cur_ct = c_cur.metadata.content_type
+        cur_im = c_cur.metadata.input_mode
+    else:
+        cur_ct = None
+        cur_im = None
+    eff_content_type: ContentType = (
+        req.content_type
+        if "content_type" in req.model_fields_set or cur_ct is None
+        else cur_ct
+    )
+    eff_input_mode: InputMode = req.input_mode or (
+        cur_im
+        if (not req.grant and cur_im and cur_im != "idea")
+        else "visual_only"
+        if eff_content_type == "visual_only"
+        else "educational_brief"
+        if eff_content_type in ("explainer", "documentary")
+        else "script"
+    )
+    eff_narration: NarrationMode = req.narration_mode or (
+        "none"
+        if eff_content_type == "visual_only" or eff_input_mode == "visual_only"
+        else "narrator"
+    )
+    eff_animation: AnimationMode = req.animation_mode or (
+        "off" if eff_content_type == "explainer" else "camera"
+    )
+    eff_style_preset: VisualStylePreset = req.visual_style_preset
+    if eff_style_preset == "auto" and eff_content_type == "explainer":
+        eff_style_preset = "editorial_infographic"
     if req.grant:
         if req.chapter_id or req.expected_revision:
             raise StudioError("Phim mới chưa có chương hoặc bản sửa để đối chiếu.")
         if not text or not text.strip():
-            raise StudioError("Hãy viết hoặc nhập bản thảo trước.")
+            raise StudioError("Hãy viết hoặc nhập nội dung trước.")
         title = (req.title or " ".join(text.split()[:9])[:200]).strip()
         create_title = title
         if req.subfolder:
-            # Ensure subfolder creation uses a filesystem-safe, collision-free name
             dest = granted(req.grant, "folder")
             clean = "".join(" " if ch in '/\\:*?"<>|' else ch for ch in title).strip(" .") or "Phim mới"
             candidate = clean
@@ -1724,30 +1776,449 @@ def quick_draft(req: QuickDraft):
                 candidate = f"{clean} {suffix}"
                 suffix += 1
             create_title = candidate
+        meta = Metadata(
+            idea=text if eff_input_mode == "idea" else "",
+            content_type=req.content_type,
+            input_mode=eff_input_mode,
+            aspect_ratio=req.aspect_ratio,
+            narration_mode=eff_narration,
+            animation_mode=eff_animation,
+            visual_style_preset=eff_style_preset,
+            target_duration_sec=req.target_duration_sec,
+            target_minutes=max(0.25, round(req.target_duration_sec / 60, 2))
+            if req.target_duration_sec
+            else 2,
+            visual_style=media.STYLE_PRESET_GUIDANCE.get(eff_style_preset, ("", ""))[0],
+        )
         create(
             Create(
                 grant=req.grant,
                 title=create_title,
                 kind=req.kind,
                 subfolder=req.subfolder,
-                metadata=Metadata(idea=text),
+                metadata=meta,
             )
         )
-        if req.subfolder and create_title != title:
-            w_created = work()
-            w_created.mutate(lambda p, _c: setattr(p, "title", title), manual_edit=True)
+        w_created = work()
+        dims = ASPECT_DIMENSIONS.get(req.aspect_ratio)
+        if dims or (req.subfolder and create_title != title):
+            def _post_create(p, c):
+                if req.subfolder and create_title != title:
+                    p.title = title
+                if dims:
+                    c.render.width, c.render.height = dims
+            w_created.mutate(_post_create, manual_edit=True)
     w = work()
     with _git_mutation(w, allow_uninitialized=True):
         cid = req.chapter_id or w.load()[0].chapters[0].id
         paths = set()
         w.mutate(
-            lambda p, c: story.quick_draft(p, c, cid, text),
+            lambda p, c: story.quick_draft(p, c, cid, text, input_mode=eff_input_mode),
             req.expected_revision,
             changed_paths=paths,
         )
         if paths:
-            w.checkpoint("story", "chia kịch bản thành cảnh", paths=sorted(paths))
+            w.checkpoint(
+                "story",
+                "lưu ý tưởng phim" if eff_input_mode == "idea" else "chia kịch bản thành cảnh",
+                paths=sorted(paths),
+            )
     return snapshot_guide(w, cid)
+
+
+class FilmSettingsReq(Model):
+    chapter_id: Id
+    expected_revision: str | None = None
+    title: str | None = Field(None, min_length=1, max_length=200)
+    content_type: ContentType | None = None
+    aspect_ratio: AspectRatio | None = None
+    narration_mode: NarrationMode | None = None
+    animation_mode: AnimationMode | None = None
+    visual_style_preset: VisualStylePreset | None = None
+    visual_style: str | None = None
+    genre: str | None = None
+    audience: str | None = None
+    target_duration_sec: int | None = Field(None, ge=0, le=36000)
+
+
+@app.post("/api/work/project/settings")
+def update_film_settings(req: FilmSettingsReq):
+    w = work()
+    with _git_mutation(w, allow_uninitialized=True):
+        def apply(p, c):
+            if req.title is not None:
+                p.title = req.title.strip()
+            m = c.metadata
+            for field in (
+                "content_type",
+                "aspect_ratio",
+                "narration_mode",
+                "animation_mode",
+                "visual_style_preset",
+                "visual_style",
+                "genre",
+                "audience",
+                "target_duration_sec",
+            ):
+                val = getattr(req, field)
+                if val is not None:
+                    setattr(m, field, val)
+            if req.aspect_ratio and req.aspect_ratio in ASPECT_DIMENSIONS:
+                c.render.width, c.render.height = ASPECT_DIMENSIONS[req.aspect_ratio]
+            if m.input_mode == "visual_only" and (
+                (req.content_type is not None and req.content_type != "visual_only")
+                or (req.narration_mode is not None and req.narration_mode != "none")
+            ):
+                m.input_mode = (
+                    "educational_brief"
+                    if m.content_type in ("explainer", "documentary")
+                    else "script"
+                )
+            elif req.content_type == "visual_only" or req.narration_mode == "none":
+                m.narration_mode = "none"
+                if m.input_mode != "idea":
+                    m.input_mode = "visual_only"
+            elif req.content_type in ("explainer", "documentary") and m.input_mode != "idea":
+                m.input_mode = "educational_brief"
+            if req.visual_style_preset and req.visual_style is None:
+                guidance = media.STYLE_PRESET_GUIDANCE.get(req.visual_style_preset, ("", ""))[0]
+                if guidance:
+                    m.visual_style = guidance
+            if req.target_duration_sec:
+                m.target_minutes = max(0.25, round(req.target_duration_sec / 60, 2))
+        w.mutate(apply, req.expected_revision, manual_edit=True)
+        w.checkpoint("story", "cập nhật thiết lập định dạng và phong cách phim")
+    data = snapshot_guide(w, req.chapter_id)
+    return {"workspace": data, "guide": data["guide"]}
+
+
+class DevelopIdeaReq(Model):
+    chapter_id: Id
+    idea: str = Field("", max_length=12000)
+    provider: Literal["agy", "codex", "mock"] = "agy"
+
+
+@app.post("/api/work/project/develop-idea")
+def develop_idea(req: DevelopIdeaReq):
+    w = work()
+    git_service.preflight(w.root, allow_uninitialized=True, active_jobs=_has_active_jobs(w))
+    p, c, _ = w.load()
+    if req.chapter_id not in c.chapters:
+        raise StudioError("Không tìm thấy chương.")
+    idea_text = (req.idea or c.metadata.idea or "").strip()
+    if not idea_text:
+        raise StudioError("Hãy nhập ý tưởng trước khi nhờ AI phát triển kịch bản.")
+    if req.idea.strip() and req.idea.strip() != c.metadata.idea:
+        with _git_mutation(w, allow_uninitialized=True):
+            w.mutate(lambda _p, cont: setattr(cont.metadata, "idea", req.idea.strip()), manual_edit=True)
+            w.checkpoint("story", "cập nhật ý tưởng phim trước khi phát triển kịch bản")
+        p, c, _ = w.load()
+    m = c.metadata
+    dur_hint = f"khoảng {m.target_duration_sec} giây" if m.target_duration_sec else f"khoảng {m.target_minutes:g} phút"
+    instruction = (
+        f"Phát triển ý tưởng sau thành kịch bản phim hoàn chỉnh bằng {p.language} "
+        f"(loại nội dung: {m.content_type}, khung hình: {m.aspect_ratio}, lời dẫn: {m.narration_mode}, "
+        f"thời lượng mục tiêu: {dur_hint}, phong cách hình ảnh: {m.visual_style_preset}). "
+        f"Chia thành các phân đoạn rõ ràng với mô tả hình ảnh (visual_cues) khớp khung hình {m.aspect_ratio} "
+        + ("và để trống lines vì đây là video không lời." if m.narration_mode == "none" else "và lời thoại/lời dẫn tự nhiên, có nhịp điệu.")
+        + f"\n\nÝ tưởng của người dùng:\n{idea_text}"
+    )
+    data = {
+        "chapter_id": req.chapter_id,
+        "role": "story",
+        "provider": req.provider,
+        "instruction": instruction,
+    }
+    tid = tasks.start(w, "agent", data, lambda job: agents.execute(job, data))
+    return {"id": tid}
+
+
+@app.get("/api/work/voices/presets")
+def voice_presets():
+    caps_data = media.capabilities()
+    return {
+        "voices": caps_data.get("vieneu_voices", []),
+        "available": caps_data.get("vieneu", False),
+    }
+
+
+class VoiceAssignReq(Model):
+    chapter_id: Id
+    speaker: str = Field(min_length=1, max_length=120)
+    vieneu_voice: str = Field("", max_length=120)
+    speed: float = Field(1.0, ge=0.5, le=2.0)
+    style: str | None = Field(None, max_length=240)
+    expected_revision: str | None = None
+
+
+@app.post("/api/work/voices/assign")
+def assign_voice(req: VoiceAssignReq):
+    w = work()
+    with _git_mutation(w, allow_uninitialized=True):
+        def apply(p, c):
+            if req.chapter_id not in c.chapters:
+                raise StudioError("Không tìm thấy chương.")
+            cur = c.voices.get(req.speaker) or Voice()
+            cur.vieneu_voice = req.vieneu_voice
+            cur.speed = req.speed
+            if req.style is not None:
+                cur.style = req.style
+            c.voices[req.speaker] = cur
+        w.mutate(apply, req.expected_revision, manual_edit=True)
+        w.checkpoint("audio", f"chọn giọng đọc cho {req.speaker}")
+    data = snapshot_guide(w, req.chapter_id)
+    return {"workspace": data, "guide": data["guide"]}
+
+
+class ShotGenerateImageReq(Model):
+    chapter_id: Id
+    segment_id: Id
+    shot_id: Id
+    mode: Literal["editorial_graphic", "ai"] = "editorial_graphic"
+    prompt: str = Field("", max_length=4000)
+    expected_revision: str | None = None
+
+
+@app.post("/api/work/shot/generate-image")
+def generate_shot_image(req: ShotGenerateImageReq):
+    w = work()
+    p, c, rev = w.load()
+    if req.chapter_id not in c.chapters:
+        raise StudioError("Không tìm thấy chương.")
+    ch = c.chapters[req.chapter_id]
+    shot = next((s for s in ch.storyboard if s.id == req.shot_id), None)
+    if not shot:
+        raise StudioError("Không tìm thấy khung hình.")
+    if req.mode == "editorial_graphic":
+        with _git_mutation(w, allow_uninitialized=True):
+            if req.expected_revision is not None and req.expected_revision != rev:
+                raise Conflict("Bản đang sửa đã thay đổi.")
+            seg = next((s for s in ch.segments if s.id == shot.segment_id), None)
+            idx = next((i for i, s in enumerate(ch.storyboard, 1) if s.id == shot.id), 1)
+            total = max(1, len(ch.storyboard))
+            body = " ".join(ln.text for ln in (seg.lines if seg else []) if ln.text).strip()
+            title = (seg.title if seg and seg.title else shot.description or p.title or f"Cảnh {idx}").strip()
+            temp = w.path(".studio/cache/" + uid() + ".png")
+            temp.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                visual_cards.render_editorial_card(
+                    temp,
+                    width=c.render.width,
+                    height=c.render.height,
+                    project_title=p.title,
+                    scene_title=title,
+                    body_text=req.prompt.strip() or body or shot.description or shot.prompt,
+                    scene_index=idx,
+                    total_scenes=total,
+                )
+                dep = f"shot:{req.chapter_id}:{shot.id}"
+                paths = set()
+                def attach(proj, cont):
+                    old_id = media.target_asset_id(
+                        cont,
+                        {"chapter_id": req.chapter_id, "segment_id": req.segment_id, "shot_id": req.shot_id},
+                        "illustrations",
+                    )
+                    asset = media.register(
+                        w,
+                        temp,
+                        "illustrations",
+                        title or "Đồ họa nội dung",
+                        "editorial_graphic",
+                        chapter_id=req.chapter_id,
+                        segment_id=req.segment_id,
+                        scene_slug=req.segment_id,
+                        parameters={
+                            "placeholder": False,
+                            "visual_mode": "editorial_graphics",
+                            "shot_id": shot.id,
+                            "supersedes": old_id,
+                            "lifecycle_status": "approved",
+                            "style_id": cont.metadata.visual_style_preset or "editorial_infographic",
+                        },
+                        deps={dep: media.dependencies(cont)[dep]},
+                    )
+                    paths.add(asset.path)
+                    cont.assets.append(asset)
+                    lifecycle.attach_target(
+                        cont,
+                        asset,
+                        {
+                            "chapter_id": req.chapter_id,
+                            "segment_id": req.segment_id,
+                            "shot_id": req.shot_id,
+                            "replaces_asset_id": old_id,
+                        },
+                    )
+                w.mutate(attach, req.expected_revision, changed_paths=paths)
+                w.checkpoint("visual", f"tạo đồ họa nội dung cảnh {idx}", paths=sorted(paths))
+            finally:
+                temp.unlink(missing_ok=True)
+        data = snapshot_guide(w, req.chapter_id)
+        return {"workspace": data, "guide": data["guide"]}
+    # mode == "ai": launch real authorized AGY image generation task
+    git_service.preflight(w.root, allow_uninitialized=True, active_jobs=_has_active_jobs(w))
+    if req.expected_revision is not None and req.expected_revision != rev:
+        raise Conflict("Bản đang sửa đã thay đổi.")
+    if req.prompt.strip() and req.prompt.strip() != shot.prompt:
+        with _git_mutation(w, allow_uninitialized=True):
+            def _update_prompt(_p, cont):
+                sh = next(s for s in cont.chapters[req.chapter_id].storyboard if s.id == req.shot_id)
+                sh.prompt = req.prompt.strip()
+            w.mutate(_update_prompt, req.expected_revision, manual_edit=True)
+            w.checkpoint("visual", "cập nhật mô tả khung hình trước khi tạo ảnh AI")
+    data = {
+        "chapter_id": req.chapter_id,
+        "segment_id": req.segment_id,
+        "shot_id": req.shot_id,
+        "media": "image",
+        "provider": "agy",
+        "category": "illustrations",
+        "prompt": req.prompt.strip(),
+        "force": True,
+        "candidate_only": bool(shot.asset_id),
+    }
+    tid = tasks.start(w, "media", data, lambda job: media.generate(job, data))
+    return {"id": tid, "task": {"id": tid}}
+
+
+class SoundtrackReq(Model):
+    chapter_id: Id
+    action: Literal["attach", "generate_ambient", "volume", "remove"]
+    grant: str = ""
+    mood: Literal["calm", "cinematic", "mystery", "bright"] = "calm"
+    volume: float = Field(0.22, ge=0.02, le=1.0)
+    expected_revision: str | None = None
+
+
+def _synthesize_ambient_wav(dest: Path, duration_s: float = 16.0, mood: str = "calm") -> None:
+    """Synthesize a clean, pleasant, loop-friendly stereo ambient music bed locally using vectorized NumPy."""
+    import wave
+    import numpy as np
+
+    sr = 48000
+    n = max(sr * 4, int(sr * duration_s))
+    chords = {
+        "calm": (220.0, 277.18, 329.63, 440.0),
+        "cinematic": (146.83, 220.0, 261.63, 329.63),
+        "mystery": (130.81, 155.56, 196.0, 246.94),
+        "bright": (261.63, 329.63, 392.0, 523.25),
+    }
+    freqs = chords.get(mood, chords["calm"])
+    t = np.arange(n, dtype=np.float32) / sr
+    fade = int(sr * 1.2)
+    env = np.ones(n, dtype=np.float32)
+    if fade > 0 and fade * 2 < n:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        env[:fade] = ramp
+        env[-fade:] = ramp[::-1]
+    lfo_l = 0.72 + 0.28 * np.sin(2.0 * np.pi * 0.14 * t)
+    lfo_r = 0.72 + 0.28 * np.cos(2.0 * np.pi * 0.11 * t)
+    left = np.zeros(n, dtype=np.float32)
+    right = np.zeros(n, dtype=np.float32)
+    for idx, f in enumerate(freqs):
+        w = 0.16 / (1.0 + idx * 0.35)
+        left += w * np.sin(2.0 * np.pi * f * t + idx * 0.4) * lfo_l
+        right += w * np.sin(2.0 * np.pi * (f * 1.002) * t + idx * 0.9) * lfo_r
+    stereo = np.empty((n, 2), dtype=np.int16)
+    stereo[:, 0] = np.clip(left * env * 22000.0, -32767, 32767).astype(np.int16)
+    stereo[:, 1] = np.clip(right * env * 22000.0, -32767, 32767).astype(np.int16)
+    with wave.open(str(dest), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(stereo.tobytes())
+
+
+@app.post("/api/work/audio/soundtrack")
+def manage_soundtrack(req: SoundtrackReq):
+    w = work()
+    _, c_check, _ = w.load()
+    if req.chapter_id not in c_check.chapters:
+        raise StudioError("Không tìm thấy chương.")
+    synth_temp = None
+    if req.action == "generate_ambient":
+        synth_temp = w.path(".studio/cache/" + uid() + ".wav")
+        synth_temp.parent.mkdir(parents=True, exist_ok=True)
+        _synthesize_ambient_wav(synth_temp, duration_s=16.0, mood=req.mood)
+    try:
+        with _git_mutation(w, allow_uninitialized=True):
+            paths = set()
+
+            def apply(p, c):
+                if req.chapter_id not in c.chapters:
+                    raise StudioError("Không tìm thấy chương.")
+                ch = c.chapters[req.chapter_id]
+                tl = ch.timeline
+                if req.action == "remove":
+                    tl.clips = [cl for cl in tl.clips if cl.track != "A5"]
+                    return
+                if req.action == "volume":
+                    for cl in tl.clips:
+                        if cl.track == "A5":
+                            cl.volume = req.volume
+                    return
+                if req.action == "attach":
+                    file = granted(req.grant, "media")
+                    if media.probe(file)[0] != "audio":
+                        raise StudioError("Hãy chọn một tệp âm thanh (WAV, MP3, OGG, FLAC).")
+                    asset = media.register(
+                        w,
+                        file,
+                        "music",
+                        file.stem,
+                        "import",
+                        existing=c.assets,
+                        project_title=p.title,
+                        chapter_id=req.chapter_id,
+                        parameters={"original_name": file.name, "lifecycle_status": "approved"},
+                    )
+                else:
+                    mood_title = {
+                        "calm": "Nhạc nền êm dịu",
+                        "cinematic": "Nhạc nền điện ảnh",
+                        "mystery": "Nhạc nền huyền bí",
+                        "bright": "Nhạc nền tươi sáng",
+                    }[req.mood]
+                    asset = media.register(
+                        w,
+                        synth_temp,
+                        "music",
+                        mood_title,
+                        "local_ambient_synth",
+                        existing=c.assets,
+                        project_title=p.title,
+                        chapter_id=req.chapter_id,
+                        parameters={"mood": req.mood, "lifecycle_status": "approved"},
+                    )
+                paths.add(asset.path)
+                c.assets.append(asset)
+                total_ms = max(
+                    (cl.start_ms + cl.duration_ms for cl in tl.clips if cl.track in ("V1", "A1", "A2")),
+                    default=max(10000, sum(max(2000, sh.duration_ms) for sh in ch.storyboard)),
+                )
+                tl.clips = [cl for cl in tl.clips if cl.track != "A5"]
+                tl.clips.append(
+                    Clip(
+                        track="A5",
+                        asset_id=asset.id,
+                        start_ms=0,
+                        duration_ms=total_ms,
+                        volume=req.volume,
+                        fade_in_ms=1000,
+                        fade_out_ms=1500,
+                        loop=True,
+                    )
+                )
+                tl.duck = True
+
+            w.mutate(apply, req.expected_revision, changed_paths=paths)
+            w.checkpoint("audio", f"cập nhật nhạc nền ({req.action})", paths=sorted(paths))
+    finally:
+        if synth_temp is not None:
+            synth_temp.unlink(missing_ok=True)
+    data = snapshot_guide(w, req.chapter_id)
+    return {"workspace": data, "guide": data["guide"]}
 
 
 class GuidedRun(Model):
@@ -1756,7 +2227,7 @@ class GuidedRun(Model):
     expected_revision: str | None = None
     idempotency_key: str | None = Field(None, min_length=1, max_length=180)
     include_visuals: bool = True
-    visual_mode: Literal["auto", "local_cards", "existing_only"] = "auto"
+    visual_mode: Literal["auto", "ai", "editorial_graphics", "local_cards", "existing_only"] = "auto"
     voice_preset: str | None = Field(None, max_length=120)
 
 

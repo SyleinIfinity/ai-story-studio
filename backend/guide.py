@@ -6,7 +6,7 @@ from typing import Literal, TypedDict
 from urllib.parse import quote
 
 from . import freshness, media, tasks, timeline, ux_errors
-from .models import Project
+from .models import Project, resolve_production_profile
 from .storage import StudioError, chapter_paths, read_json, safe, shared
 
 
@@ -79,6 +79,7 @@ class Guide(TypedDict):
     revision: str
     scope: str
     state: Literal[
+        "idea_needs_script",
         "empty_idea",
         "proposal_pending",
         "needs_assets",
@@ -105,6 +106,13 @@ class Guide(TypedDict):
 
 
 ACTIONS = {
+    "idea_needs_script": (
+        "Đã lưu ý tưởng",
+        "Phát triển ý tưởng thành kịch bản nhiều cảnh trước khi sản xuất.",
+        "develop_idea",
+        "Phát triển kịch bản bằng AI",
+        "edit",
+    ),
     "empty_idea": (
         "Chưa có kịch bản",
         "Chia ý tưởng thành cảnh và lời đọc để bắt đầu.",
@@ -238,6 +246,8 @@ def export_info(bundle, cid) -> LastExport:
 
 def inventory(p, c, cid, states):
     ch = c.chapters[cid]
+    profile = resolve_production_profile(c, cid)
+    uses_speech = bool(profile["uses_speech"])
     voices = media.selected_speech(c)
     active = {a.id: a for a in c.assets if media.usable_in_draft(a)}
     candidates = defaultdict(list)
@@ -260,17 +270,18 @@ def inventory(p, c, cid, states):
         changed = missing = False
         ids, images = [], []
         duration = 0
-        for line in seg.lines:
-            a = voices.get((cid, line.id))
-            if a and states[a.id]["integrity"] == "VALID":
-                ids.append(line.id)
-                duration += a.duration_ms
-                if states[a.id]["freshness"] == "STALE":
-                    slots["stale_voices"].append(line.id)
-                    changed = True
-            else:
-                slots["missing_voices"].append(line.id)
-                missing = True
+        if uses_speech:
+            for line in seg.lines:
+                a = voices.get((cid, line.id))
+                if a and states[a.id]["integrity"] == "VALID":
+                    ids.append(line.id)
+                    duration += a.duration_ms
+                    if states[a.id]["freshness"] == "STALE":
+                        slots["stale_voices"].append(line.id)
+                        changed = True
+                else:
+                    slots["missing_voices"].append(line.id)
+                    missing = True
         shots = [sh for sh in ch.storyboard if sh.segment_id == seg.id]
         for sh in shots or [None]:
             if sh:
@@ -313,7 +324,7 @@ def inventory(p, c, cid, states):
         changed |= bool(comp)
         status = (
             "needs_assets"
-            if missing or not seg.lines
+            if missing or (uses_speech and not seg.lines)
             else "needs_review"
             if pending
             else "draft_changed"
@@ -329,6 +340,8 @@ def inventory(p, c, cid, states):
             duration = max(cl.start_ms + cl.duration_ms for cl in clips) - min(
                 cl.start_ms for cl in clips
             )
+        elif not uses_speech:
+            duration = sum(max(1500, sh.duration_ms) for sh in shots) or seg.estimated_ms
         scenes.append(
             {
                 "segment_id": seg.id,
@@ -451,7 +464,10 @@ def from_snapshot(w, p, c, revision, cid, states, bundle) -> Guide:
     ):
         state = "proposal_pending"
     elif not scenes:
-        state = "empty_idea"
+        if c.metadata.input_mode == "idea" and (c.metadata.idea.strip() or c.chapters[cid].manuscript.strip()):
+            state = "idea_needs_script"
+        else:
+            state = "empty_idea"
     elif slots["pending_candidates"]:
         state = "needs_review"
     elif slots["stale_voices"] or slots["stale_visuals"] or slots["stale_compositions"]:
@@ -462,9 +478,19 @@ def from_snapshot(w, p, c, revision, cid, states, bundle) -> Guide:
         state = "needs_assets"
     status, detail, action, label, kind = ACTIONS[state]
     draft_placeholders = media.assigned_placeholders(c, [cid])
-    if export["exists"] and draft_placeholders and not bundle.get("draft_placeholders", False):
-        # Older local-card exports predate the explicit draft flag.
-        export["draft_placeholders"] = True
+    # Bug 8.6 fix: Historical export placeholder status MUST come strictly from the export's own
+    # manifest / recorded asset fingerprints, NEVER overwritten by later working-draft edits!
+    export_asset_ids = {
+        k.split(":", 1)[1]
+        for k in (bundle.get("input_fingerprints") or {})
+        if k.startswith("asset:")
+    }
+    placeholder_ids = {
+        a.id for a in c.assets
+        if a.parameters.get("placeholder") or a.source == "local_scene_art"
+    }
+    if export["exists"] and "draft_placeholders" not in bundle and export_asset_ids:
+        export["draft_placeholders"] = bool(export_asset_ids & placeholder_ids)
     if export["draft_placeholders"]:
         export["qa_approved"] = False
         if state in ("ready", "ready_to_review_export"):
@@ -518,6 +544,7 @@ def from_snapshot(w, p, c, revision, cid, states, bundle) -> Guide:
         undoable_task_id=latest_undoable(w, cid),
         update_preview=update_preview(c, cid, slots),
         draft_placeholders=draft_placeholders,
+        production_profile=resolve_production_profile(c, cid),
     )
 
 

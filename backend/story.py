@@ -232,33 +232,86 @@ def seed(w, kind):
     w.mutate(fill)
 
 
-def quick_draft(p, c, cid, text=None):
-    """Structure the user's own words locally. Re-entry fills empty slots in place."""
-    from .models import Shot
+def quick_draft(p, c, cid, text=None, *, input_mode: str | None = None):
+    """Structure user input adaptively according to intent: script, educational brief, visual-only, or idea."""
+    from .models import Shot, resolve_production_profile
 
     if cid not in c.chapters:
         raise StudioError("Không tìm thấy chương.")
     ch = c.chapters[cid]
+    mode = input_mode or c.metadata.input_mode or "script"
+    profile = resolve_production_profile(c, cid)
+    ratio = str(profile["aspect_ratio"])
+    framing = (
+        "Khung dọc 9:16"
+        if ratio == "9:16"
+        else "Khung vuông 1:1"
+        if ratio == "1:1"
+        else "Toàn cảnh 16:9"
+    )
     if text is not None and text.strip() != ch.manuscript.strip():
         if ch.segments:
             raise StudioError(
                 "Chương đã có cảnh. Hãy sửa từng cảnh để giữ các bản thu."
             )
         ch.manuscript = text.strip()
+    if mode == "idea" and not ch.segments:
+        # Never turn a raw prompt like "Hãy tạo một phim khoa học viễn tưởng..." into spoken narration!
+        idea_text = (text or ch.manuscript or c.metadata.idea).strip()
+        if not idea_text:
+            raise StudioError("Hãy nhập ý tưởng trước.")
+        c.metadata.idea = idea_text
+        c.metadata.input_mode = "idea"
+        ch.manuscript = ""
+        return
+
     if not ch.segments:
         ch.manuscript = ch.manuscript.strip() or c.metadata.idea.strip()
-        segment_text(ch)
-        for seg in ch.segments:
-            seg.title = " ".join(seg.manuscript.splitlines()[0].split()[:9]).strip(
-                " .!?…"
-            )
-            seg.lines = []
+        if mode == "visual_only" and "\n\n" not in ch.manuscript and "\n" in ch.manuscript:
+            raw_lines = [ln.strip() for ln in ch.manuscript.splitlines() if ln.strip()]
+            ch.segments = [
+                Segment(
+                    title=" ".join(ln.split()[:9]).strip(" .!?…#-*•") or f"Cảnh {i}",
+                    manuscript=ln,
+                    visual_cues=ln,
+                    estimated_ms=4500,
+                )
+                for i, ln in enumerate(raw_lines, 1)
+            ]
+        else:
+            segment_text(ch)
+            for idx, seg in enumerate(ch.segments, 1):
+                first_line = seg.manuscript.splitlines()[0].strip() if seg.manuscript else f"Cảnh {idx}"
+                if mode == "educational_brief" and ":" in first_line and len(first_line.split(":", 1)[0]) <= 36:
+                    head_prefix, head_rest = first_line.split(":", 1)
+                    seg.title = (head_rest.strip() or head_prefix.strip()).strip(" #-*•.")
+                else:
+                    seg.title = " ".join(first_line.split()[:9]).strip(" .!?…#-*•") or f"Cảnh {idx}"
+                seg.lines = []
     for seg in ch.segments:
-        if not seg.lines:
-            for paragraph in seg.manuscript.splitlines():
-                dialogue = re.fullmatch(r"\s*([\w][\w .'-]{0,35}):\s*(.+)", paragraph)
+        if mode == "visual_only" or profile["narration_mode"] == "none":
+            seg.lines = []
+            seg.estimated_ms = max(3500, seg.estimated_ms or 4500)
+        elif not seg.lines:
+            paragraphs = [p.strip() for p in seg.manuscript.splitlines() if p.strip()]
+            for p_idx, clean_p in enumerate(paragraphs):
+                # In educational_brief mode, a leading "Phần 1: ..." / "Bước 1: ..." line is a section title,
+                # NOT a dialogue speaker — omit the "Phần 1:" prefix from spoken lines when body lines follow!
+                if (
+                    mode == "educational_brief"
+                    and p_idx == 0
+                    and len(paragraphs) > 1
+                    and ":" in clean_p
+                    and len(clean_p.split(":", 1)[0]) <= 36
+                ):
+                    continue
+                dialogue = (
+                    None
+                    if mode == "educational_brief"
+                    else re.fullmatch(r"\s*([\w][\w .'-]{0,35}):\s*(.+)", clean_p)
+                )
                 speaker, words = (
-                    dialogue.groups() if dialogue else ("narrator", paragraph)
+                    dialogue.groups() if dialogue else ("narrator", clean_p)
                 )
                 for sentence in re.split(r"(?<=[.!?…])\s+", words.strip()):
                     if sentence:
@@ -269,8 +322,8 @@ def quick_draft(p, c, cid, text=None):
                                 kind="dialogue" if dialogue else "narration",
                             )
                         )
-        if not seg.lines:
-            raise StudioError("Phân đoạn chưa có lời đọc.")
+            if not seg.lines:
+                raise StudioError("Phân đoạn chưa có lời đọc.")
         if not any(sh.segment_id == seg.id for sh in ch.storyboard):
             existing = next(
                 (
@@ -283,17 +336,29 @@ def quick_draft(p, c, cid, text=None):
                 ),
                 None,
             )
-            first = seg.lines[0]
+            first_speaker = seg.lines[0].speaker if seg.lines else ""
+            shot_method = (
+                "motion"
+                if profile["animation_mode"] == "camera"
+                else "static"
+            )
+            shot_effect = "zoom-in" if shot_method == "motion" else "none"
             ch.storyboard.append(
                 Shot(
                     segment_id=seg.id,
-                    description=seg.title,
-                    method="static",
-                    framing="Toàn cảnh 16:9",
+                    description=seg.manuscript[:160] if mode == "visual_only" else seg.title,
+                    method=shot_method,
+                    effect=shot_effect,
+                    framing=framing,
                     focus_subject=seg.title,
-                    active_speaker=first.speaker,
-                    narrative_purpose="Giới thiệu " + seg.title,
+                    active_speaker=first_speaker,
+                    narrative_purpose=(
+                        "Trình bày trực quan " + seg.title
+                        if mode in ("educational_brief", "visual_only")
+                        else "Giới thiệu " + seg.title
+                    ),
                     prompt=seg.manuscript,
+                    duration_ms=max(3500, seg.estimated_ms or 4500),
                     asset_id=existing.id if existing else "",
                 )
             )

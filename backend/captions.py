@@ -25,10 +25,22 @@ def normalized(word):
 
 
 _COMPOUNDS = {
-    "học trò", "then cửa", "bà lão", "cánh cửa", "đèn dầu", "chuyến đò",
-    "trường thi", "bàn tay", "cô ấy", "chúng tao", "mắt gỗ", "vết sém",
-    "bát nước", "ngòi bút", "tờ giấy", "gói cơm", "ngón tay", "thành giường",
+    "học trò", "bà lão", "cánh cửa", "then cửa", "bàn tay", "cô ấy", "chúng tôi",
+    "ngón tay", "tờ giấy", "mặt trời", "bầu trời", "đại dương", "ánh sáng",
+    "thời gian", "cuộc sống", "không gian", "thế giới", "bóng tối", "con người",
 }
+
+
+def max_line_for_canvas(width: int = 1920, height: int = 1080) -> int:
+    """Adapt caption line character budget to aspect ratio so vertical Shorts never overflow."""
+    if width <= 0 or height <= 0:
+        return 42
+    ratio = width / height
+    if ratio < 0.8:
+        return 24
+    if ratio < 1.2:
+        return 32
+    return 42
 
 
 def _caption_atoms(tokens):
@@ -145,7 +157,7 @@ def audit_cues(clips, target_cps: float = 17.0, max_cps: float = 20.0) -> dict:
     }
 
 
-def cues(text, alignment, clip, duration, pause_ms=0):
+def cues(text, alignment, clip, duration, pause_ms=0, max_line: int = 42):
     tokens = list(re.finditer(r"\S+", text))
     if not tokens:
         return []
@@ -161,10 +173,11 @@ def cues(text, alignment, clip, duration, pause_ms=0):
     groups = []
     lines = []
     first = 0
+    comma_break = max(18, int(max_line * 0.72))
     for i, word in _caption_atoms([m.group() for m in tokens]):
         if not lines:
             first = i
-        if lines and len(lines[-1]) + len(word) + 1 <= 42:
+        if lines and len(lines[-1]) + len(word) + 1 <= max_line:
             lines[-1] += " " + word
         elif len(lines) < 2:
             lines.append(word)
@@ -172,7 +185,7 @@ def cues(text, alignment, clip, duration, pause_ms=0):
             groups.append((first, "\n".join(lines)))
             first, lines = i, [word]
         if word.rstrip('”»"').endswith((".", "?", "!", ";", ":")) or (
-            word.endswith(",") and len(" ".join(lines)) >= 30
+            word.endswith(",") and len(" ".join(lines)) >= comma_break
         ):
             groups.append((first, "\n".join(lines)))
             lines = []

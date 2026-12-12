@@ -132,27 +132,107 @@ class AnimationProfile(Model):
     style_id: str = Field("", max_length=80)
 
 
+ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "16:9": (1920, 1080),
+    "9:16": (1080, 1920),
+    "1:1": (1080, 1080),
+}
+
+ContentType = Literal[
+    "story", "explainer", "documentary", "product", "short", "visual_only"
+]
+InputMode = Literal["idea", "script", "educational_brief", "visual_only"]
+AspectRatio = Literal["16:9", "9:16", "1:1", "custom"]
+NarrationMode = Literal["narrator", "dialogue", "mixed", "none"]
+AnimationMode = Literal["off", "camera", "character"]
+VisualStylePreset = Literal[
+    "auto",
+    "illustrated_2d",
+    "cinematic_realistic",
+    "anime",
+    "editorial_infographic",
+    "minimal_motion",
+    "custom",
+]
+
+
 class Metadata(Model):
-    genre: str = "Kinh dị"
+    genre: str = ""
     additional_genres: list[str] = []
     idea: str = ""
-    perspective: str = "Ngôi thứ ba"
+    perspective: str = ""
     style: str = ""
     audience: str = ""
     target_minutes: float = Field(2, gt=0, le=600)
+    target_duration_sec: int = Field(0, ge=0, le=36000)
     estimated_chapters: int = Field(1, ge=1, le=2000)
     tone: str = ""
     ending: str = ""
     restrictions: str = ""
     instructions: str = ""
-    visual_style: str = "Minh họa điện ảnh"
+    content_type: ContentType = "story"
+    input_mode: InputMode = "script"
+    aspect_ratio: AspectRatio = "16:9"
+    narration_mode: NarrationMode = "narrator"
+    animation_mode: AnimationMode = "camera"
+    visual_style_preset: VisualStylePreset = "auto"
+    visual_style: str = ""
     style_id: str = Field("", max_length=80)
     animation_profile: AnimationProfile = Field(default_factory=AnimationProfile)
     image_provider: Literal["auto", "codex", "agy", "flow"] = "auto"
     pacing: Literal["slow", "balanced", "fast"] = "balanced"
     speech_provider: Literal["auto", "local", "free-tts", "piper", "vieneu"] = "auto"
     visual_quality: str = Field("", max_length=500)
-    level: Literal["illustrated", "motion", "cinematic"] = "motion"
+    level: Literal["illustrated", "motion", "cinematic"] = "illustrated"
+
+
+def resolve_production_profile(content: "Content", cid: str = "") -> dict[str, object]:
+    """Resolve effective adaptive production settings without mutating legacy workspaces."""
+    m = content.metadata
+    w, h = content.render.width, content.render.height
+    ratio = m.aspect_ratio
+    if ratio == "16:9" and (w, h) != (1920, 1080):
+        if w < h:
+            ratio = "9:16"
+        elif w == h:
+            ratio = "1:1"
+        elif round(w / max(1, h), 2) != round(16 / 9, 2):
+            ratio = "custom"
+    ch = content.chapters.get(cid) if cid else (next(iter(content.chapters.values()), None))
+    has_dialogue = bool(ch and any(l.kind == "dialogue" for s in ch.segments for l in s.lines))
+    has_lines = bool(ch and any(s.lines for s in ch.segments))
+    narration = m.narration_mode
+    if narration == "narrator" and has_dialogue:
+        narration = "mixed"
+    if m.content_type == "visual_only":
+        narration = "none"
+    animation = m.animation_mode
+    if m.content_type in ("explainer", "documentary") and animation == "character":
+        animation = "camera"
+    if (
+        ch
+        and m.animation_mode == "camera"
+        and m.content_type not in ("explainer", "documentary", "visual_only")
+        and any(sh.mouth_animation_enabled or sh.eye_anchor for sh in ch.storyboard)
+    ):
+        # Preserve legacy story workspaces that authored explicit character animation shots.
+        animation = "character"
+    target_sec = m.target_duration_sec or int(round(m.target_minutes * 60))
+    return {
+        "content_type": m.content_type,
+        "input_mode": m.input_mode,
+        "aspect_ratio": ratio,
+        "width": w,
+        "height": h,
+        "narration_mode": narration,
+        "uses_speech": narration != "none",
+        "has_lines": has_lines,
+        "animation_mode": animation,
+        "uses_character_animation": animation == "character",
+        "visual_style_preset": m.visual_style_preset,
+        "style_id": m.style_id,
+        "target_duration_sec": target_sec,
+    }
 
 
 class Profile(Model):
@@ -256,7 +336,7 @@ class Line(Model):
 class Beat(Model):
     id: Id = Field(default_factory=uid)
     purpose: str
-    line_ids: list[Id] = Field(min_length=1)
+    line_ids: list[Id] = []
 
 
 class Segment(Model):
@@ -377,7 +457,7 @@ class Clip(Model):
     loop: bool = False
     enabled: bool = True
     text: str = ""
-    caption_source: Literal["estimated", "espeak", "whisper"] = "estimated"
+    caption_source: Literal["estimated", "espeak", "whisper", "visual_title"] = "estimated"
     caption_uncertain: bool = False
     caption_basis: str = ""
     cue_line_id: str = ""

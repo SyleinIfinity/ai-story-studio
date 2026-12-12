@@ -18,6 +18,14 @@ class UndoConflict(Conflict):
 # Match diagnostics from older workspaces, local tools, and existing pipeline stages.
 RULES = (
     (
+        "workspace_locked",
+        ("cửa sổ khác", "open.lock"),
+        "Dự án đang mở ở cửa sổ khác",
+        "Hãy đóng cửa sổ AI Story Studio đang mở dự án này rồi thử mở lại.",
+        "Thử lại",
+        "review_changes",
+    ),
+    (
         "draft_placeholders",
         ("bản nháp có hình tạm",),
         "Bản nháp có hình tạm",

@@ -179,15 +179,63 @@ def register(w, file, category, title, source, license="", existing=(), created_
     )
 
 
-STYLE_NEGATIVE_VERSION = "1"
-STYLE_NEGATIVES = ("no photorealism, no semi-realistic painterly oil rendering, no 3D CGI, "
-                   "no chibi, no embedded text/captions/watermarks")
+STYLE_NEGATIVE_VERSION = "2"
+STYLE_NEGATIVES = (
+    "no photorealism, no semi-realistic painterly oil rendering, no 3D CGI, "
+    "no chibi, no embedded text/captions/watermarks"
+)
+
+STYLE_PRESET_GUIDANCE: dict[str, tuple[str, str]] = {
+    "illustrated_2d": (
+        "Mature hand-drawn 2D illustration, clean outlines, controlled cel shading, coherent character design.",
+        STYLE_NEGATIVES,
+    ),
+    "cinematic_realistic": (
+        "Cinematic film still, natural volumetric lighting, realistic textures and depth of field, movie-grade color grading.",
+        "no cartoon outlines, no chibi, no embedded watermarks or random gibberish text",
+    ),
+    "anime": (
+        "High-craft modern anime key visual, crisp lineart, atmospheric lighting, expressive framing.",
+        "no photorealistic stock photos, no 3D plastic CGI, no watermarks or unrequested text",
+    ),
+    "editorial_infographic": (
+        "Clean editorial visual diagram, crisp layout, legible high-contrast visual hierarchy, uncluttered modern design.",
+        "no cluttered clip-art, no watermarks, no illegible distorted text",
+    ),
+    "minimal_motion": (
+        "Minimalist modern editorial composition, clean geometric lighting, calm negative space, cohesive color palette.",
+        "no visual clutter, no watermarks, no unrequested captions",
+    ),
+}
+
+
+def style_negatives_for(metadata) -> str:
+    """Return style-appropriate negative constraints instead of forcing 2D cel bans globally."""
+    style_id = (getattr(metadata, "style_id", "") or "").strip().lower()
+    preset = (getattr(metadata, "visual_style_preset", "") or "auto").strip().lower()
+    if preset == "illustrated_2d" or "cel" in style_id or style_id.startswith(("mature-2d", "2d-")):
+        return STYLE_NEGATIVES
+    if preset in STYLE_PRESET_GUIDANCE:
+        return STYLE_PRESET_GUIDANCE[preset][1]
+    return "no watermarks, no distorted faces, no unrequested random text"
 
 
 def visual_style_prompt(c, chapter, prompt):
-    rules = dict.fromkeys(filter(None, (c.metadata.visual_style, chapter.style, c.metadata.visual_quality)))
-    return "\n".join([prompt, f"Canonical style_id: {c.metadata.style_id or '(unassigned)'}",
-                      *rules, "Mandatory visual constraints: " + STYLE_NEGATIVES])
+    m = c.metadata
+    preset = getattr(m, "visual_style_preset", "auto") or "auto"
+    preset_positive = STYLE_PRESET_GUIDANCE.get(preset, ("", ""))[0]
+    ratio = getattr(m, "aspect_ratio", "16:9") or "16:9"
+    w, h = c.render.width, c.render.height
+    orientation = "vertical portrait" if w < h else "square" if w == h else "widescreen landscape"
+    rules = dict.fromkeys(
+        filter(None, (preset_positive, m.visual_style, chapter.style, m.visual_quality))
+    )
+    parts = [prompt, f"Target frame: {ratio} ({w}x{h} {orientation}) — compose subjects natively for this aspect ratio."]
+    if m.style_id:
+        parts.append(f"Canonical style_id: {m.style_id}")
+    parts.extend(rules)
+    parts.append("Visual constraints: " + style_negatives_for(m))
+    return "\n".join(parts)
 
 
 def reference_provenance(w, assets, ids, style_id):

@@ -157,8 +157,9 @@ _STABLE_NAMES = {Path(path).name for path in STABLE_DOCUMENT_PATHS}
 
 
 def compact_slug(content: str, *, project_title: str = "", max_len: int = 21,
-                 fallback: str = "tai-nguyen") -> str:
-    """Prefer subject names and production IDs when shortening a media label."""
+                 fallback: str = "tai-nguyen",
+                 priority_terms: Iterable[str] | None = None) -> str:
+    """Prefer production IDs and optional project terms when shortening a media label."""
     # A label copied from an allocated media filename may include its sequence and timestamp.
     content = re.sub(r"(?:-\d{2,})?-\d{2}h\d{2}-\d{2}-\d{2}-\d{4}(?:\.[a-z0-9]+)?$", "", content, flags=re.I)
     raw = slugify_vn(content, max_len=max(len(content) * 2, 64), fallback="")
@@ -172,9 +173,10 @@ def compact_slug(content: str, *, project_title: str = "", max_len: int = 21,
     if parts[start:start + len(title)] == title:
         del parts[start:start + len(title)]
     units = re.findall(r"s\d+-(?:sh|l)\d+(?=-|$)|[^-]+", "-".join(parts))
+    preferred = {slugify_vn(t, max_len=24, fallback="") for t in (priority_terms or ())} - {""}
     def priority(i):
         word = units[i]
-        return (0 if _ID.fullmatch(word) else 1 if word in {"long", "nuong", "me", "cha"} else 2, i)
+        return (0 if _ID.fullmatch(word) else 1 if word in preferred else 2, i)
 
     chosen = []
     for i in sorted(range(len(units)), key=priority):

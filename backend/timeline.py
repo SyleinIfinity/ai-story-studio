@@ -21,7 +21,7 @@ from .media import (
     stale,
     timing_hash,
 )
-from .models import CameraKeyframe, Clip, Shot, Timeline, uid
+from .models import CameraKeyframe, Clip, Shot, Timeline, resolve_production_profile, uid
 from .storage import Conflict, StudioError, atomic, encode, fingerprint
 
 
@@ -30,7 +30,7 @@ def shot_boundaries(shots, segment, speech, start, end):
     boundaries = {0: start, len(shots): end}
     for i, shot in enumerate(shots):
         beat = next((b for b in segment.beats if b.id == shot.beat_id), None)
-        line_id = shot.line_id or (beat.line_ids[0] if beat else "")
+        line_id = shot.line_id or (beat.line_ids[0] if beat and beat.line_ids else "")
         shot.timing = "estimated"
         if shot.offset_ms is not None:
             at = start + shot.offset_ms
@@ -161,7 +161,9 @@ def build(p, c, cid, audio_only=False):
                 if item.track == "V4" and item.line_id == line.id
             ]
             alignment = a.parameters.get("alignment", {})
-            basis = fingerprint([a.id, line.text, cl.source_in_ms, cl.speed, alignment])
+            basis = fingerprint(
+                [a.id, line.text, cl.source_in_ms, cl.speed, alignment, c.render.width, c.render.height]
+            )
             if (
                 prev
                 and previous
@@ -172,9 +174,10 @@ def build(p, c, cid, audio_only=False):
                     sub.start_ms = max(0, sub.start_ms + pos - prev.start_ms)
                     clips.append(sub)
             else:
+                max_line = captions.max_line_for_canvas(c.render.width, c.render.height)
                 for i, (start_ms, length, phrase, method, uncertain) in enumerate(
                     captions.cues(
-                        line.text, alignment, cl, a.duration_ms, line.pause_ms
+                        line.text, alignment, cl, a.duration_ms, line.pause_ms, max_line=max_line
                     )
                 ):
                     sub = (
@@ -211,13 +214,14 @@ def build(p, c, cid, audio_only=False):
                     embedded += min(100, upcoming.parameters.get("leading_ms", 0))
                 pause = max(0, round(pause - embedded))
             pos += cl.duration_ms + pause
-        if pos == start:
-            pos += s.estimated_ms
-        if audio_only:
-            continue
         shotlist = [
             sh.model_copy(deep=True) for sh in ch.storyboard if sh.segment_id == s.id
         ]
+        if pos == start:
+            shot_total = sum(max(1500, sh.duration_ms) for sh in shotlist) if shotlist else 0
+            pos += shot_total or s.estimated_ms
+        if audio_only:
+            continue
         legacy_single = not shotlist
         if not shotlist:
             shotlist = [
@@ -245,6 +249,33 @@ def build(p, c, cid, audio_only=False):
             duration = cuts[idx + 1] - last
             shot.duration_ms = duration
             shots.append(shot)
+            if (
+                c.metadata.narration_mode == "none"
+                and not s.lines
+                and (shot.description or s.title)
+                and not any(
+                    item.track == "V4" and item.segment_id == s.id and item.start_ms == last
+                    for item in clips
+                )
+            ):
+                import textwrap
+
+                caption_text = (shot.description or s.title).strip()
+                if caption_text:
+                    max_line = captions.max_line_for_canvas(c.render.width, c.render.height)
+                    wrapped = textwrap.fill(caption_text, width=max_line)
+                    clips.append(
+                        Clip(
+                            track="V4",
+                            segment_id=s.id,
+                            shot_id=shot.id,
+                            start_ms=last,
+                            duration_ms=max(1200, duration - 200),
+                            text=wrapped,
+                            subtitle_position="bottom",
+                            caption_source="visual_title",
+                        )
+                    )
             prior = next(
                 (x for x in old.clips if x.shot_id == shot.id and x.track == "V1"), None
             )
@@ -296,8 +327,17 @@ def build(p, c, cid, audio_only=False):
     clips.extend(
         x
         for x in old.clips
-        if not x.line_id and (x.track != "V1" or (not audio_only and not x.shot_id))
+        if not x.line_id
+        and x.caption_source != "visual_title"
+        and (x.track != "V1" or (not audio_only and not x.shot_id))
     )
+    total_chapter_ms = max(
+        (x.start_ms + x.duration_ms for x in clips if x.track in ("V1", "A1", "A2")),
+        default=pos,
+    )
+    for cl in clips:
+        if cl.track == "A5" and cl.loop and not cl.manual_timing and total_chapter_ms > 0:
+            cl.duration_ms = max(1000, total_chapter_ms - cl.start_ms)
     line_starts = {
         x.line_id: x.start_ms for x in clips if x.line_id and x.track in ("A1", "A2")
     }
@@ -448,7 +488,9 @@ def issues(w, c, cid):
             and cl.source_in_ms + cl.duration_ms * cl.speed > a.duration_ms + 80
         ):
             warnings.append("Clip vượt thời lượng nguồn: " + a.title)
-    if not any(cl.track == "V4" for cl in ch.timeline.clips):
+    if resolve_production_profile(c, cid)["uses_speech"] and not any(
+        cl.track == "V4" for cl in ch.timeline.clips
+    ):
         warnings.append("Chưa có phụ đề.")
     return list(dict.fromkeys(warnings))
 
@@ -625,7 +667,11 @@ def effects(cl, w, h, fps):
 
 
 def styled_subtitles(clips, width, height):
-    font = max(12, round(height * 0.048))
+    portrait = height > width
+    base = min(width, height)
+    font = max(12, round(base * (0.050 if portrait else 0.048)))
+    margin_x = round(width * (0.08 if portrait else 0.06))
+    margin_v = round(height * (0.14 if portrait else 0.06))
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -637,7 +683,7 @@ def styled_subtitles(clips, width, height):
     ]
     for name, alignment in [("bottom", 2), ("middle", 5), ("top", 8)]:
         lines.append(
-            f"Style: {name},DejaVu Sans,{font},&H00FFFFFF,&H00FFFFFF,&H000F1415,&H00000000,0,0,0,0,100,100,0,0,1,{max(1, round(font / 18))},0,{alignment},{round(width * 0.06)},{round(width * 0.06)},{round(height * 0.06)},1"
+            f"Style: {name},DejaVu Sans,{font},&H00FFFFFF,&H00FFFFFF,&H000F1415,&H00000000,0,0,0,0,100,100,0,0,1,{max(1, round(font / 18))},0,{alignment},{margin_x},{margin_x},{margin_v},1"
         )
     lines += [
         "[Events]",
@@ -709,6 +755,8 @@ def _resolve_animated_shot_video(
     strict AnimationProfile enforcement.
     """
     if not shot:
+        return None
+    if resolve_production_profile(c)["animation_mode"] != "character":
         return None
     wants_anim = bool(
         shot.mouth_animation_enabled
@@ -1256,6 +1304,7 @@ def compile_render(w, c, req, tmp, animated_out=None):
 
 
 def _app_git_revision():
+    import hashlib
     import subprocess
     from .storage import APP
 
@@ -1266,7 +1315,27 @@ def _app_git_revision():
             text=True,
             timeout=5,
         )
-        return proc.stdout.strip() if proc.returncode == 0 else ""
+        rev = proc.stdout.strip() if proc.returncode == 0 else ""
+        if not rev:
+            return ""
+        status = subprocess.run(
+            ["git", "-C", str(APP), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if status.returncode == 0 and status.stdout.strip():
+            diff = subprocess.run(
+                ["git", "-C", str(APP), "diff", "--stat", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            digest = hashlib.sha256(
+                (status.stdout + "\n" + (diff.stdout or "")).encode("utf-8")
+            ).hexdigest()[:8]
+            return f"{rev}-dirty-{digest}"
+        return rev
     except Exception:
         return ""
 
@@ -1334,6 +1403,19 @@ def build_output_bundle_manifest(
     cids = list(chapter_ids or [cid])
     input_fps = freshness.bundle_input_fingerprints(c, cids, root=w.root)
 
+    # Normalize kdenlive_summary paths to published output/ relative paths (never leak stage/ or absolute paths)
+    normalized_kd = dict(kd_export or {})
+    if normalized_kd:
+        normalized_kd["path"] = bundle["kdenlive"]
+        if "kdenlive_subtitle_ass" in sidecars:
+            normalized_kd["subtitle_track"] = sidecars["kdenlive_subtitle_ass"]["path"]
+            normalized_kd["native_subtitle_ass"] = sidecars["kdenlive_subtitle_ass"]["path"]
+        elif normalized_kd.get("native_subtitle_ass"):
+            normalized_kd["native_subtitle_ass"] = ass_rel
+
+    normalized_val = dict(kd_validation or {})
+    if normalized_val.get("path") and deliverables.get("kdenlive", {}).get("path"):
+        normalized_val["path"] = deliverables["kdenlive"]["path"]
     manifest = {
         "schema_version": 2,
         "project_id": p.id,
@@ -1365,9 +1447,9 @@ def build_output_bundle_manifest(
         "sidecars": sidecars,
         "duration_diff_ms": dur_diff,
         "duration_consistent": dur_ok,
-        "baked_effects": (kd_export or {}).get("baked_effects", []),
-        "kdenlive_summary": kd_export or {},
-        "kdenlive_validation": kd_validation or {},
+        "baked_effects": normalized_kd.get("baked_effects", []),
+        "kdenlive_summary": normalized_kd,
+        "kdenlive_validation": normalized_val,
         "valid": valid,
     }
     if write_manifest:

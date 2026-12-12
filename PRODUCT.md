@@ -1,23 +1,27 @@
 # AI Story Studio — Product Truth
 
 ## Mission
-AI Story Studio is a local-first, zero-paywall Vietnamese story-to-video creation application.
-Creators write or refine a story, hear natural Vietnamese character voices, review illustrated scenes, and export a complete playable and editable movie — without learning Git, JSON, FFmpeg, model IDs, or developer studio workflows.
+AI Story Studio is a local-first, zero-paywall **general-purpose** Vietnamese video production application.
+Creators produce multi-genre videos — narrative short films, multi-episode series, educational/science explainers, documentaries, 9:16 vertical Shorts/Reels, and silent visual showcases — without learning Git, JSON, FFmpeg, model IDs, or developer studio workflows.
 
 ## Primary User & Context
-- **Audience:** Non-technical Vietnamese storytellers and independent creators making illustrated short films and multi-scene stories (from 30-second shorts to 15-minute episodes).
-- **Environment:** Laptop screens (`1366×768` and `1440×900+`), often in dim/evening lighting, running locally on consumer hardware (Arch Linux / desktop, CPU or 4 GB VRAM GPU) with zero cloud subscription billing or export paywalls.
+- **Audience:** Non-technical Vietnamese creators, educators, storytellers, and short-form video makers (from 20-second vertical Shorts to 15-minute episodes).
+- **Environment:** Laptop screens (`1024×768`, `1366×768`, `1440×900+`), often in dim/evening lighting, running locally on consumer hardware (Arch Linux / desktop, CPU or 4 GB VRAM GPU) with zero cloud subscription billing or export paywalls.
 - **Core Rule:** *"I want to make a video. I do not want to learn how the system makes a video."*
+- **General-Purpose & Adaptive Principle:** No single project (including *Then Cửa Giữ Hồn*) is allowed to dictate global defaults for visual style, aspect ratio, genre, character casting, narration, or lip-sync animation. Only stages useful to the chosen video type run.
 
 ## Core Product Architecture ("Make the Movie the Workspace")
 1. **Home (`Phim của tôi`):**
-   - Immediate single-field idea starter (**"Tạo phim mới"**) plus secondary **"Mở thư mục dự án"** and **"Dùng phim mẫu"**.
-   - Recent projects shown as visual movie cards with real thumbnail, title, honest export status (**"Bản xuất gần nhất · 13:02"** with 1-click **"Xem phim"**), and draft-change indicator when edits exist after the last export.
-2. **Unified Movie Workspace (`Xưởng phim` — Default Creator Mode):**
-   - **Left Scene Rail (`Cảnh phim`):** Named scenes with miniature 16:9 frame thumbnails, spoken duration, and clear plain-Vietnamese status.
-   - **Center Theater & Scene Stage:** Manifest-backed video player that explicitly identifies what is playing (**"Bản phim đã xuất"** vs **"Xem thử cảnh"**), paired with one primary guide-driven action bar (`Tạo kịch bản` → `Hoàn thiện tự động` → `Cập nhật phần đã sửa` → `Chọn bản dùng` → `Xem và duyệt phim` → `Xem phim`).
-   - **Inline Scene Script & Shot Strip:** Edit dialogue/narration directly in place, play the active approved voice take, re-record a single line, or inspect/replace shots without switching studios.
-   - **Contextual Inspector & Human-Readable AI Assistant:** Review AI suggestions as plain Vietnamese before/after cards with impact summary, 1-click Apply, and 1-click Undo — zero raw JSON in normal flows.
+   - Intent-aware starter with 4 explicit entry modes (**`Từ ý tưởng`**, **`Từ kịch bản sẵn`**, **`Giải thích / Giáo dục`**, **`Video không lời`**) so an idea prompt is never read aloud as raw narration, educational headings never become fictional characters, and silent videos skip TTS/lip-sync completely.
+   - Native aspect-ratio selection (**`16:9 Ngang`**, **`9:16 Dọc`**, **`1:1 Vuông`**) plus expandable **Tùy chỉnh thêm** (visual style preset, narration mode, animation mode, target duration).
+   - Recent projects shown as visual movie cards with cache-safe thumbnails, honest export status (**"Đã xuất · 13:02"**), and single-primary-CTA hierarchy.
+2. **Unified Movie Workspace (`Xưởng phim` — Independent Default Creator Mode):**
+   - **Independent Creator Controls (No forced trip to Expert Mode):**
+     - **Thiết lập (`FilmSettingsModal`):** Content type, aspect ratio (`16:9`/`9:16`/`1:1`/custom), visual style preset, narration mode, animation mode, target duration.
+     - **Giọng đọc (`VoicesModal`):** Per-speaker VieNeu-TTS v3 Turbo preset picker, speaking speed, and real speaker-specific voice auditioning (hidden automatically for silent videos).
+     - **Nhạc nền (`SoundtrackModal`):** Import local audio file or synthesize a clean local ambient music bed (`Êm dịu`, `Điện ảnh`, `Huyền bí`, `Tươi sáng`), adjust volume with auto-ducking, or remove.
+     - **Shot & Line Inspector (`SceneInspector`):** Edit text/speaker/voice/emotion/pause, re-record & promote takes, generate AI artwork (`provider="agy"`), generate instant Vietnamese editorial graphics (`visual_cards.py`), or replace images from disk.
+   - **Aspect-Aware Theater & Single-Primary-Action Rule:** Displays `16:9`, `9:16`, and `1:1` natively; strictly one primary amber CTA per active surface; historical export status (`draft_placeholders`, `integrity`, `freshness`) is isolated to the exported manifest and never mutated by later working-draft edits.
    - **Friendly Version History (`Lịch sử bản lưu`):** Dated plain-Vietnamese save points and 1-click restore with automatic safety backup, backed by independent native local Git.
 3. **Progressive Disclosure (`Công cụ nâng cao`):**
    - Preserves 100% of the existing Expert Studio (Story, Audio, Video tabs, multitrack Timeline, facial rig & animation parameters, Asset Library, manual Google Flow, provider/model settings, Git operations, task logs, and Kdenlive/OTIO export) with round-trip chapter/scene selection preserved.

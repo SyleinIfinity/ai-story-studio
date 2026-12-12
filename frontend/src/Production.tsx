@@ -383,7 +383,7 @@ export function Production() {
                         <Field label="Nhân vật nói chính (active_speaker)">
                           <input
                             value={sh.active_speaker || ''}
-                            placeholder="vd: nuong, mother, long, father"
+                            placeholder="vd: narrator, linh, hai"
                             onChange={(e) =>
                               editShot(sh.id, {
                                 active_speaker: e.target.value,
@@ -394,7 +394,7 @@ export function Production() {
                         <Field label="Ghi chú chủ thể lấy nét (metadata)">
                           <input
                             value={sh.focus_subject || ''}
-                            placeholder="vd: nuong, mother_hand"
+                            placeholder="vd: nhan_vat_chinh, vat_the_trung_tam"
                             onChange={(e) =>
                               editShot(sh.id, { focus_subject: e.target.value })
                             }
@@ -405,7 +405,7 @@ export function Production() {
                         <input
                           defaultValue={(sh.visible_characters || []).join(', ')}
                           key={sh.id + '-' + (sh.visible_characters || []).join(',')}
-                          placeholder="vd: nuong, mother, long"
+                          placeholder="vd: linh, hai"
                           onBlur={(e) =>
                             editShot(sh.id, {
                               visible_characters: e.target.value
@@ -1008,7 +1008,7 @@ export function Production() {
                 <Field label="Mã phong cách chuẩn (style_id)">
                   <input
                     value={d.w.content.metadata.style_id || ''}
-                    placeholder="vd: TCGH-2D-CEL-v2.1"
+                    placeholder="vd: cinematic-2d-v1"
                     onChange={(e) =>
                       d.edit((w) => {
                         w.content.metadata.style_id = e.target.value
@@ -1059,7 +1059,7 @@ export function Production() {
                     d.w.content.metadata.animation_profile?.mouth_sprite_dir ||
                     ''
                   }
-                  placeholder="vd: production/v2.1/sprites"
+                  placeholder="vd: visual/animation/mouth-sprites"
                   onChange={(e) =>
                     d.edit((w) => {
                       const ap = w.content.metadata.animation_profile || {

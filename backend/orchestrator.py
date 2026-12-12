@@ -1,9 +1,6 @@
 """One durable journal and one owned tasks.Job per guided production attempt."""
 
-import random
 from contextlib import ExitStack
-
-from PIL import Image, ImageDraw
 
 from . import (
     captions,
@@ -15,8 +12,9 @@ from . import (
     tasks,
     timeline,
     ux_errors,
+    visual_cards,
 )
-from .models import now, uid
+from .models import now, resolve_production_profile, uid
 from .storage import Conflict, StudioError, Waiting, fingerprint, read_json
 
 LIVE = ("pending", "running")
@@ -88,28 +86,37 @@ def checked(w, revision):
     return p, c
 
 
-def local_card(job, cid, shot_id, revision):
-    """Create reproducible, clearly identified substitute artwork in the shot's slot."""
+def _shot_context(c, cid, shot_id):
+    ch = c.chapters[cid]
+    shot = next(s for s in ch.storyboard if s.id == shot_id)
+    seg = next((s for s in ch.segments if s.id == shot.segment_id), None)
+    idx = next((i for i, s in enumerate(ch.storyboard, 1) if s.id == shot_id), 1)
+    total = max(1, len(ch.storyboard))
+    body = " ".join(ln.text for ln in (seg.lines if seg else []) if ln.text).strip()
+    if not body and seg:
+        body = (seg.manuscript or seg.visual_cues or "").strip()
+    return shot, seg, idx, total, body
+
+
+def editorial_card(job, cid, shot_id, revision):
+    """Create a production-grade Vietnamese editorial/explainer graphic matching the project canvas."""
     w = job.w
-    _p, c = checked(w, revision)
-    shot = next(s for s in c.chapters[cid].storyboard if s.id == shot_id)
-    rng = random.Random(shot.description + shot.prompt)
-    image = Image.new("RGB", (1280, 720), "#e8b28a")
-    draw = ImageDraw.Draw(image)
-    x = rng.randint(180, 1120)
-    draw.ellipse((x - 56, 128, x + 56, 240), fill="#ffdf9b")
-    for y, fill in (
-        (405, "#bd8780"),
-        (475, "#926f7b"),
-        (540, "#625a70"),
-        (620, "#364557"),
-    ):
-        ridge = [(x, y - rng.randint(0, 112)) for x in range(0, 1344, 64)]
-        draw.polygon([*ridge, (1280, 720), (0, 720)], fill=fill)
+    p, c = checked(w, revision)
+    shot, seg, idx, total, body = _shot_context(c, cid, shot_id)
+    title = (seg.title if seg and seg.title else shot.description or p.title or f"Cảnh {idx}").strip()
     temp = w.path(".studio/cache/" + uid() + ".png")
     temp.parent.mkdir(parents=True, exist_ok=True)
     try:
-        image.save(temp)
+        visual_cards.render_editorial_card(
+            temp,
+            width=c.render.width,
+            height=c.render.height,
+            project_title=p.title,
+            scene_title=title,
+            body_text=body or shot.description or shot.prompt,
+            scene_index=idx,
+            total_scenes=total,
+        )
         with w.mutex, w.lock():
             checked(w, revision)
             job.check()
@@ -118,7 +125,65 @@ def local_card(job, cid, shot_id, revision):
                 w,
                 temp,
                 "illustrations",
-                shot.description or "Phong cảnh",
+                title or "Đồ họa nội dung",
+                "editorial_graphic",
+                chapter_id=cid,
+                segment_id=shot.segment_id,
+                scene_slug=shot.segment_id,
+                parameters={
+                    "placeholder": False,
+                    "visual_mode": "editorial_graphics",
+                    "shot_id": shot.id,
+                    "lifecycle_status": "approved",
+                    "style_id": c.metadata.visual_style_preset or "editorial_infographic",
+                },
+                deps={dep: media.dependencies(c)[dep]},
+            )
+
+            def attach(project, content):
+                if shot.asset_id:
+                    asset.parameters["supersedes"] = shot.asset_id
+                content.assets.append(asset)
+                ch_now = content.chapters[cid]
+                next(sh for sh in ch_now.storyboard if sh.id == shot_id).asset_id = asset.id
+                for cl in ch_now.timeline.clips:
+                    if cl.track == "V1" and cl.shot_id == shot_id:
+                        cl.asset_id = asset.id
+
+            paths = {asset.path}
+            _, _, revision = w.mutate(attach, revision, changed_paths=paths)
+            w.checkpoint("visual", f"tạo đồ họa nội dung cảnh {idx}", paths=sorted(paths))
+            return revision
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def local_card(job, cid, shot_id, revision):
+    """Create a clearly marked, aspect-matched storyboard draft slate (explicitly a draft placeholder)."""
+    w = job.w
+    _p, c = checked(w, revision)
+    shot, seg, idx, total, body = _shot_context(c, cid, shot_id)
+    title = (seg.title if seg and seg.title else shot.description or f"Cảnh {idx}").strip()
+    temp = w.path(".studio/cache/" + uid() + ".png")
+    temp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        visual_cards.render_storyboard_slate(
+            temp,
+            width=c.render.width,
+            height=c.render.height,
+            scene_index=idx,
+            scene_title=title,
+            description=shot.description or body or shot.prompt,
+        )
+        with w.mutex, w.lock():
+            checked(w, revision)
+            job.check()
+            dep = f"shot:{cid}:{shot.id}"
+            asset = media.register(
+                w,
+                temp,
+                "illustrations",
+                shot.description or title or "Khung hình nháp",
                 "local_scene_art",
                 chapter_id=cid,
                 segment_id=shot.segment_id,
@@ -137,13 +202,15 @@ def local_card(job, cid, shot_id, revision):
                 if shot.asset_id:
                     asset.parameters["supersedes"] = shot.asset_id
                 content.assets.append(asset)
-                next(
-                    sh for sh in content.chapters[cid].storyboard if sh.id == shot_id
-                ).asset_id = asset.id
+                ch_now = content.chapters[cid]
+                next(sh for sh in ch_now.storyboard if sh.id == shot_id).asset_id = asset.id
+                for cl in ch_now.timeline.clips:
+                    if cl.track == "V1" and cl.shot_id == shot_id:
+                        cl.asset_id = asset.id
 
             paths = {asset.path}
             _, _, revision = w.mutate(attach, revision, changed_paths=paths)
-            w.checkpoint("visual", "lưu hình phong cảnh tạm", paths=sorted(paths))
+            w.checkpoint("visual", f"lưu khung hình nháp cảnh {idx}", paths=sorted(paths))
             return revision
     finally:
         temp.unlink(missing_ok=True)
@@ -193,9 +260,13 @@ def produce(job, row, revision, voice_resources):
                 job.check()
                 raise CandidateReview(asset)
     states = freshness.evaluate_assets(w, c)
+    profile = resolve_production_profile(c, cid)
     slots, _ = guide.inventory(p, c, cid, states)
-    voices = slots["missing_voices"] + (
-        slots["stale_voices"] if row["kind"] == "update_changed" else []
+    voices = (
+        slots["missing_voices"]
+        + (slots["stale_voices"] if row["kind"] == "update_changed" else [])
+        if profile["uses_speech"]
+        else []
     )
     visuals = slots["missing_visuals"]
     if row["kind"] == "update_changed" and options["include_visuals"] and options["visual_mode"] != "existing_only":
@@ -205,12 +276,16 @@ def produce(job, row, revision, voice_resources):
                 old_id = media.target_asset_id(
                     c, {"chapter_id": cid, "shot_id": shot.id}, "illustrations"
                 )
-                if by_id[old_id].source != "local_scene_art":
+                if by_id[old_id].source not in ("local_scene_art", "editorial_graphic"):
                     raise Waiting(
                         "Hình minh họa của cảnh đã đổi. Hãy duyệt hình thay thế trước khi tiếp tục."
                     )
                 visuals.append(shot.id)
-    all_lines = {line.id: line for s in c.chapters[cid].segments for line in s.lines}
+    all_lines = (
+        {line.id: line for s in c.chapters[cid].segments for line in s.lines}
+        if profile["uses_speech"]
+        else {}
+    )
     aligned = row.setdefault("aligned_inputs", {})
     speech = media.selected_speech(c)
 
@@ -299,14 +374,42 @@ def produce(job, row, revision, voice_resources):
                 stage,
                 f"Đang chuẩn bị hình ảnh · {visuals.index(target) + 1}/{len(visuals)} cảnh",
             )
-            if (
-                not options["include_visuals"]
-                or options["visual_mode"] == "existing_only"
-            ):
+            vmode = options.get("visual_mode") or "auto"
+            if not options["include_visuals"] or vmode == "existing_only":
                 raise Waiting(
                     "Phân đoạn thiếu hình minh họa. Hãy chọn hình cho cảnh rồi tiếp tục."
                 )
-            revision = local_card(job, cid, target, revision)
+            _, live_c = checked(w, revision)
+            use_editorial = (
+                vmode == "editorial_graphics"
+                or (
+                    vmode == "auto"
+                    and (
+                        live_c.metadata.content_type == "explainer"
+                        or live_c.metadata.visual_style_preset == "editorial_infographic"
+                    )
+                )
+            )
+            if vmode == "ai":
+                shot = next(s for s in live_c.chapters[cid].storyboard if s.id == target)
+                res = media.generate(
+                    job,
+                    {
+                        "chapter_id": cid,
+                        "segment_id": shot.segment_id,
+                        "shot_id": shot.id,
+                        "media": "image",
+                        "provider": "agy",
+                        "expected_revision": revision,
+                        "force": True,
+                        "guided_run_id": row["id"],
+                    },
+                )
+                revision = res["revision"]
+            elif use_editorial:
+                revision = editorial_card(job, cid, target, revision)
+            else:
+                revision = local_card(job, cid, target, revision)
         elif stage == "align":
             progress(stage, "Đang căn phụ đề và dựng phim")
             result = captions.align(

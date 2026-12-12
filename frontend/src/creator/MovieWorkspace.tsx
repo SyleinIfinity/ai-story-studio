@@ -9,6 +9,8 @@ import {
   History,
   Image as ImageIcon,
   LoaderCircle,
+  Mic,
+  Music,
   Pause,
   Play,
   Plus,
@@ -17,6 +19,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Sliders,
   Volume2,
   Wand2,
 } from 'lucide-react'
@@ -39,7 +42,10 @@ import {
   type Workspace,
 } from '../types'
 import { CreatorAssistant } from './CreatorAssistant'
+import { FilmSettingsModal } from './FilmSettingsModal'
 import { FriendlyVersions } from './FriendlyVersions'
+import { SoundtrackModal } from './SoundtrackModal'
+import { VoicesModal } from './VoicesModal'
 import { Modal } from '../ui'
 import { SceneInspector, lineDraft, type LineDraft } from './SceneInspector'
 
@@ -99,6 +105,11 @@ export function MovieWorkspace({
   const [draftBusy, setDraftBusy] = useState(false)
   const [showAssistant, setShowAssistant] = useState(false)
   const [showVersions, setShowVersions] = useState(false)
+  const [showFilmSettings, setShowFilmSettings] = useState(false)
+  const [showVoices, setShowVoices] = useState(false)
+  const [showSoundtrack, setShowSoundtrack] = useState(false)
+  const [shotGenTasks, setShotGenTasks] = useState<Record<string, string>>({})
+  const [ideaBusy, setIdeaBusy] = useState(false)
   const [playingLineId, setPlayingLineId] = useState('')
   const [runBusy, setRunBusy] = useState(false)
   const [railOpen, setRailOpen] = useState(false)
@@ -407,6 +418,9 @@ export function MovieWorkspace({
           el?.focus()
         }
         return
+      case 'develop_idea':
+        void startDevelopIdea()
+        return
       case 'review_proposal':
         setShowAssistant(true)
         return
@@ -492,6 +506,93 @@ export function MovieWorkspace({
     }
   }
 
+  const startDevelopIdea = async () => {
+    if (ideaBusy) return
+    setIdeaBusy(true)
+    try {
+      await api('work/project/develop-idea', {
+        chapter_id: chapterId,
+        idea: draftText.trim() || workspace.content.metadata.idea || '',
+        provider: 'agy',
+      })
+      setShowAssistant(true)
+      setInspectLineId('')
+      setInspectShotId('')
+      onNotice('AI đang phát triển kịch bản từ ý tưởng của bạn. Xem đề xuất ở bảng Trợ lý AI.')
+    } catch (e) {
+      onNotice(friendlyError(e).message, true)
+    } finally {
+      setIdeaBusy(false)
+    }
+  }
+
+  const assignVoiceQuick = async (speaker: string, vieneuVoice: string) => {
+    const saved = (await onSaveWorkspace()) || workspace
+    const cur = saved.content.voices[speaker]
+    const res = await api<{ workspace: Workspace; guide: Guide }>('work/voices/assign', {
+      chapter_id: chapterId,
+      speaker,
+      vieneu_voice: vieneuVoice,
+      speed: cur?.speed || 1,
+      style: cur?.style || '',
+      expected_revision: saved.revision,
+    })
+    onWorkspaceUpdated(res.workspace)
+    setGuide(res.guide)
+    onNotice(`Đã chọn giọng “${vieneuVoice || 'Mặc định'}” cho ${displaySpeaker(speaker, res.workspace)}.`)
+  }
+
+  const generateShotVisual = async (
+    shot: Shot,
+    mode: 'ai' | 'editorial_graphic',
+    promptText: string,
+  ) => {
+    const saved = (await onSaveWorkspace()) || workspace
+    const res = await api<{
+      workspace?: Workspace
+      guide?: Guide
+      id?: string
+      task?: { id: string }
+    }>('work/shot/generate-image', {
+      chapter_id: chapterId,
+      segment_id: shot.segment_id,
+      shot_id: shot.id,
+      mode,
+      prompt: promptText,
+      expected_revision: saved.revision,
+    })
+    const taskId = res.id || res.task?.id
+    if (res.workspace) {
+      onWorkspaceUpdated(res.workspace)
+      if (res.guide) setGuide(res.guide)
+      onNotice('Đã tạo đồ họa nội dung mới cho khung hình này.')
+    } else if (taskId) {
+      setShotGenTasks((old) => ({ ...old, [shot.id]: taskId }))
+      onNotice('AI đang tạo hình ảnh mới cho khung hình này…')
+    }
+  }
+
+  const shotGenTaskId = inspectShotId ? shotGenTasks[inspectShotId] || '' : ''
+  const shotGenTask = tasks.find((t) => t.id === shotGenTaskId)
+  useEffect(() => {
+    if (shotGenTask?.status !== 'completed') return
+    let alive = true
+    api<Workspace>('work/read')
+      .then((fresh) => {
+        if (alive) {
+          onWorkspaceUpdated(fresh)
+          void loadGuide()
+          onNotice('Đã tạo xong hình ảnh AI mới. Bạn có thể xem và chọn dùng ngay.')
+        }
+      })
+      .catch((e) => {
+        if (alive) onNotice(friendlyError(e).message, true)
+      })
+    return () => {
+      alive = false
+    }
+  }, [shotGenTaskId, shotGenTask?.status])
+
   const replaceShotImage = async (shot: Shot) => {
     try {
       const picked = await api<{ grant?: string }>('pick', { kind: 'media' })
@@ -514,6 +615,9 @@ export function MovieWorkspace({
     const lineId = newId + '-l01'
     const shotId = newId + '-sh01'
     const nextNum = (chapter?.segments.length || 0) + 1
+    const silent = guide?.production_profile
+      ? !guide.production_profile.uses_speech
+      : workspace.content.metadata.narration_mode === 'none'
     onEditWorkspace((copy) => {
       const ch = copy.content.chapters[chapterId]
       if (!ch) return
@@ -522,16 +626,18 @@ export function MovieWorkspace({
         title: `Cảnh ${nextNum}`,
         stage: '',
         manuscript: '',
-        lines: [
-          {
-            id: lineId,
-            kind: 'narration',
-            speaker: 'Người kể',
-            text: 'Nhập lời kể hoặc lời thoại cho cảnh mới tại đây.',
-            emotion: 'Tự nhiên',
-            pause_ms: 350,
-          },
-        ],
+        lines: silent
+          ? []
+          : [
+              {
+                id: lineId,
+                kind: 'narration',
+                speaker: 'narrator',
+                text: 'Nhập lời kể hoặc lời thoại cho cảnh mới tại đây.',
+                emotion: 'Tự nhiên',
+                pause_ms: 350,
+              },
+            ],
         visual_cues: '',
         audio_cues: '',
         characters: [],
@@ -540,7 +646,7 @@ export function MovieWorkspace({
       ch.storyboard.push({
         id: shotId,
         segment_id: newId,
-        line_id: lineId,
+        line_id: silent ? '' : lineId,
         description: `Khung hình mở đầu cảnh ${nextNum}`,
         prompt: '',
         effect: 'zoom-in',
@@ -549,8 +655,13 @@ export function MovieWorkspace({
       })
     })
     onChangeSegment(newId)
-    setEditingLineId(lineId)
-    setEditingText('Nhập lời kể hoặc lời thoại cho cảnh mới tại đây.')
+    if (!silent) {
+      setEditingLineId(lineId)
+      setEditingText('Nhập lời kể hoặc lời thoại cho cảnh mới tại đây.')
+    } else {
+      setSelectedShotId(shotId)
+      setInspectShotId(shotId)
+    }
   }
 
   const revealOutput = async () => {
@@ -579,7 +690,7 @@ export function MovieWorkspace({
   const recoverFrom = (action: RecoveryAction) => {
     switch (action) {
       case 'configure_voice':
-        if (canLeave()) onSwitchExpert('audio')
+        setShowVoices(true)
         break
       case 'open_settings': onOpenSettings(); break
       case 'configure_provider':
@@ -623,6 +734,25 @@ export function MovieWorkspace({
   ).length
 
   const isRunning = Boolean(activeRun && ['pending', 'running'].includes(activeRun.status))
+  const aspectRatio =
+    guide?.production_profile?.aspect_ratio ||
+    workspace.content.metadata.aspect_ratio ||
+    '16:9'
+  const usesSpeech = guide?.production_profile
+    ? guide.production_profile.uses_speech
+    : workspace.content.metadata.narration_mode !== 'none'
+  const surfaceOwnsPrimary = Boolean(
+    showFilmSettings ||
+      showVoices ||
+      showSoundtrack ||
+      showVersions ||
+      showAssistant ||
+      updateSheet ||
+      inspectedLine ||
+      inspectedShot ||
+      editingLineId ||
+      !chapter?.segments.length,
+  )
   const statusTone =
     guide?.state === 'ready'
       ? 'cr-pill-ok'
@@ -671,14 +801,15 @@ export function MovieWorkspace({
         </div>
 
         <div className="cr-topbar-actions">
-          {guide?.primary_action && (
+          {guide?.primary_action &&
+            !(guide.state === 'idea_needs_script' && !chapter?.segments.length) && (
             <button
               type="button"
-              className="cr-btn cr-btn-primary"
-              disabled={guide.primary_action.disabled || runBusy || draftBusy}
+              className={`cr-btn ${surfaceOwnsPrimary ? 'cr-btn-subtle' : 'cr-btn-primary'}`}
+              disabled={guide.primary_action.disabled || runBusy || draftBusy || ideaBusy}
               onClick={handlePrimaryAction}
             >
-              {isRunning ? (
+              {isRunning || ideaBusy ? (
                 <LoaderCircle size={15} className="spin" />
               ) : guide.primary_action.id === 'play_export' ||
                 guide.primary_action.id === 'review_export' ? (
@@ -691,6 +822,41 @@ export function MovieWorkspace({
               {guide.primary_action.label}
             </button>
           )}
+
+          <button
+            type="button"
+            className="cr-btn cr-btn-ghost cr-btn-sm"
+            aria-label="Thiết lập định dạng & phong cách phim"
+            title="Thiết lập khung hình, thể loại, phong cách"
+            onClick={() => setShowFilmSettings(true)}
+          >
+            <Sliders size={15} />
+            <span className="cr-hide-compact">Thiết lập</span>
+          </button>
+
+          {usesSpeech && (
+            <button
+              type="button"
+              className="cr-btn cr-btn-ghost cr-btn-sm"
+              aria-label="Chọn giọng đọc trong phim"
+              title="Chọn & nghe thử giọng đọc từng nhân vật"
+              onClick={() => setShowVoices(true)}
+            >
+              <Mic size={15} />
+              <span className="cr-hide-compact">Giọng đọc</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="cr-btn cr-btn-ghost cr-btn-sm"
+            aria-label="Nhạc nền"
+            title="Nhạc nền & âm lượng"
+            onClick={() => setShowSoundtrack(true)}
+          >
+            <Music size={15} />
+            <span className="cr-hide-compact">Nhạc nền</span>
+          </button>
 
           <button
             type="button"
@@ -837,7 +1003,7 @@ export function MovieWorkspace({
                   ) : (
                     <button
                       type="button"
-                      className="cr-btn cr-btn-primary cr-btn-sm"
+                      className="cr-btn cr-btn-subtle cr-btn-sm"
                       disabled={runBusy}
                       onClick={() => void resumeRun()}
                     >
@@ -884,6 +1050,7 @@ export function MovieWorkspace({
             </section>
           )}
 
+          {(Boolean(chapter?.segments.length) || Boolean(guide?.last_export?.playable)) && (
           <section className="cr-theater" aria-label="Màn hình xem phim">
             <div className="cr-theater-bar">
               <div className="cr-mode-tabs" role="tablist">
@@ -938,7 +1105,7 @@ export function MovieWorkspace({
               </div>
             </div>
 
-            <div className="cr-theater-frame">
+            <div className="cr-theater-frame" data-aspect={aspectRatio}>
               {stageMode === 'movie' && guide?.last_export?.playable ? (
                 <video
                   ref={videoRef}
@@ -971,55 +1138,96 @@ export function MovieWorkspace({
             {guide?.last_export?.playable && guide.last_export.freshness === 'STALE' && (
               <div className="cr-dual-truth-note">
                 <span>
-                  Bản phim gần nhất vẫn xem được ngay (<strong>{formatClock(guide.last_export.duration_sec)}</strong>).
-                  Bản đang sửa có thay đổi mới chưa nằm trong tệp phim này.
+                  Bản phim gần nhất vẫn xem được ngay (<strong>{formatClock(guide.last_export.duration_sec)}</strong>) và không bị ghi đè.
+                  Bản đang sửa có thay đổi mới — nhấn <strong>“{guide.primary_action.label}”</strong> ở thanh trên khi sẵn sàng xuất lại.
                 </span>
-                <button
-                  type="button"
-                  className="cr-btn cr-btn-subtle cr-btn-sm"
-                  disabled={isRunning || runBusy}
-                  onClick={() => void startGuidedRun('update_changed')}
-                >
-                  <RefreshCw size={13} />
-                  Cập nhật phần đã sửa
-                </button>
+                {guide.primary_action.id !== 'update_changed' && (
+                  <button
+                    type="button"
+                    className="cr-btn cr-btn-subtle cr-btn-sm"
+                    disabled={isRunning || runBusy}
+                    onClick={() => void startGuidedRun('update_changed')}
+                  >
+                    <RefreshCw size={13} />
+                    Cập nhật phần đã sửa
+                  </button>
+                )}
               </div>
             )}
           </section>
+          )}
 
           <section className="cr-scene-desk" tabIndex={-1} aria-label="Nội dung cảnh đang chọn">
             {!chapter?.segments.length ? (
-              <div className="cr-empty-story-box">
-                <h2>Viết hoặc dán câu chuyện của bạn</h2>
-                <p className="cr-muted">
-                  Chia mỗi đoạn thành một cảnh ngắn. Nhấn nút bên dưới để ứng dụng tự tách cảnh và lời đọc.
-                </p>
-                <textarea
-                  id="cr-empty-story"
-                  rows={6}
-                  value={draftText}
-                  onChange={(e) => setDraftText(e.target.value)}
-                  placeholder="Nhập câu chuyện tiếng Việt tại đây…"
-                />
-                <div className="cr-empty-story-actions">
-                  <button
-                    type="button"
-                    className="cr-btn cr-btn-primary"
-                    disabled={!draftText.trim() || draftBusy}
-                    onClick={() => void startQuickDraft()}
-                  >
-                    <Wand2 size={15} />
-                    {draftBusy ? 'Đang chia cảnh…' : 'Chia cảnh & lời đọc'}
-                  </button>
+              guide?.state === 'idea_needs_script' ? (
+                <div className="cr-empty-story-box">
+                  <h2>Ý tưởng đã lưu — sẵn sàng phát triển kịch bản</h2>
+                  <p className="cr-muted">
+                    Hệ thống không tự đọc nguyên câu yêu cầu của bạn thành lời thuyết minh. Hãy nhờ AI viết thành kịch bản chi tiết theo khung hình <strong>{aspectRatio}</strong> để bạn duyệt trước, hoặc dán kịch bản có sẵn bên dưới.
+                  </p>
+                  <textarea
+                    id="cr-empty-story"
+                    rows={5}
+                    value={draftText}
+                    onChange={(e) => setDraftText(e.target.value)}
+                    placeholder="Chỉnh sửa ý tưởng hoặc dán kịch bản có sẵn…"
+                  />
+                  <div className="cr-empty-story-actions">
+                    <button
+                      type="button"
+                      className="cr-btn cr-btn-primary"
+                      disabled={!draftText.trim() || ideaBusy}
+                      onClick={() => void startDevelopIdea()}
+                    >
+                      {ideaBusy ? <LoaderCircle size={15} className="spin" /> : <Sparkles size={15} />}
+                      {ideaBusy ? 'AI đang viết kịch bản…' : 'Phát triển kịch bản bằng AI'}
+                    </button>
+                    <button
+                      type="button"
+                      className="cr-btn cr-btn-subtle"
+                      disabled={!draftText.trim() || draftBusy}
+                      onClick={() => void startQuickDraft()}
+                    >
+                      <Wand2 size={15} />
+                      {draftBusy ? 'Đang chia cảnh…' : 'Dùng trực tiếp làm kịch bản'}
+                    </button>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="cr-empty-story-box">
+                  <h2>Viết hoặc dán nội dung video của bạn</h2>
+                  <p className="cr-muted">
+                    Chia mỗi đoạn thành một cảnh ngắn. Nhấn nút bên dưới để ứng dụng tự tách cảnh phù hợp với định dạng <strong>{aspectRatio}</strong>.
+                  </p>
+                  <textarea
+                    id="cr-empty-story"
+                    rows={6}
+                    value={draftText}
+                    onChange={(e) => setDraftText(e.target.value)}
+                    placeholder="Nhập kịch bản hoặc mô tả các khung hình tại đây…"
+                  />
+                  <div className="cr-empty-story-actions">
+                    <button
+                      type="button"
+                      className="cr-btn cr-btn-primary"
+                      disabled={!draftText.trim() || draftBusy}
+                      onClick={() => void startQuickDraft()}
+                    >
+                      <Wand2 size={15} />
+                      {draftBusy ? 'Đang chia cảnh…' : 'Chia cảnh ngay'}
+                    </button>
+                  </div>
+                </div>
+              )
             ) : activeSegment ? (
               <>
                 <div className="cr-scene-desk-head">
                   <div>
                     <h2>{activeSegment.title}</h2>
                     <span className="cr-muted">
-                      {activeSegment.lines.length} câu thoại · {sceneShots.length} khung hình
+                      {usesSpeech
+                        ? `${activeSegment.lines.length} câu lời đọc · ${sceneShots.length} khung hình · ${aspectRatio}`
+                        : `Video không lời · ${sceneShots.length} khung hình · ${aspectRatio}`}
                     </span>
                   </div>
                   <div className="cr-scene-desk-actions">
@@ -1138,7 +1346,7 @@ export function MovieWorkspace({
                 {sceneShots.length > 0 && (
                   <div className="cr-shot-strip-section">
                     <h3>Khung hình trong cảnh</h3>
-                    <div className="cr-shot-strip">
+                    <div className="cr-shot-strip" data-aspect={aspectRatio}>
                       {sceneShots.map((sh, i) => {
                         const selected = activeShot?.id === sh.id && stageMode === 'scene'
                         return (
@@ -1182,18 +1390,23 @@ export function MovieWorkspace({
             line={inspectedLine}
             shot={inspectedShot}
             speakers={speakers}
+            voicePresets={home.media_policy?.vieneu_voices}
             draft={lineDrafts[draftKey(inspectLineId)]}
             recordingTaskId={recordingTaskId}
             recordingTask={recordingTask}
+            shotGenTaskId={shotGenTaskId}
+            shotGenTask={shotGenTask}
             onDraft={(fields) => {
               if (!inspectedLine) return
               if (JSON.stringify(fields) === JSON.stringify(lineDraft(inspectedLine))) clearLineDraft(inspectLineId)
               else setLineDrafts((old) => ({ ...old, [draftKey(inspectLineId)]: fields }))
             }}
             onSaveLine={async (patch) => { await saveInlineLine(patch) }}
+            onAssignVoice={assignVoiceQuick}
             onRerecordLine={rerecordLine}
             onPromoteTake={promoteTake}
             onReplaceShotImage={replaceShotImage}
+            onGenerateShotVisual={generateShotVisual}
             onOpenExpert={(studio) => { if (canLeave()) onSwitchExpert(studio) }}
             onClose={() => {
               setInspectLineId('')
@@ -1244,6 +1457,50 @@ export function MovieWorkspace({
             onClick={() => void startGuidedRun('update_changed', true)}>Cập nhật cả lời đọc và hình ảnh</button>
         </div>
       </Modal>}
+      {showFilmSettings && (
+        <FilmSettingsModal
+          workspace={workspace}
+          chapterId={chapterId}
+          initialAspect={aspectRatio}
+          onSaveBeforeApply={onSaveWorkspace}
+          onUpdated={(nextW, nextG) => {
+            onWorkspaceUpdated(nextW)
+            setGuide(nextG)
+          }}
+          onNotice={onNotice}
+          onClose={() => setShowFilmSettings(false)}
+        />
+      )}
+      {showVoices && (
+        <VoicesModal
+          home={home}
+          workspace={workspace}
+          chapterId={chapterId}
+          speakers={speakers}
+          tasks={tasks}
+          onStartTask={onStartTask}
+          onSaveBeforeApply={onSaveWorkspace}
+          onUpdated={(nextW, nextG) => {
+            onWorkspaceUpdated(nextW)
+            setGuide(nextG)
+          }}
+          onNotice={onNotice}
+          onClose={() => setShowVoices(false)}
+        />
+      )}
+      {showSoundtrack && (
+        <SoundtrackModal
+          workspace={workspace}
+          chapterId={chapterId}
+          onSaveBeforeApply={onSaveWorkspace}
+          onUpdated={(nextW, nextG) => {
+            onWorkspaceUpdated(nextW)
+            setGuide(nextG)
+          }}
+          onNotice={onNotice}
+          onClose={() => setShowSoundtrack(false)}
+        />
+      )}
       {showVersions && (
         <FriendlyVersions
           chapterId={chapterId}

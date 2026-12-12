@@ -206,6 +206,41 @@ export function isActiveTake(a: Asset): boolean {
   const st = String(a.parameters?.lifecycle_status || '').toLowerCase()
   return !['candidate', 'rejected', 'superseded', 'failed', 'generating'].includes(st)
 }
+export type ContentType =
+  | 'story'
+  | 'series'
+  | 'explainer'
+  | 'documentary'
+  | 'short_social'
+  | 'visual_only'
+export type InputMode = 'idea' | 'script' | 'educational_brief' | 'visual_only'
+export type AspectRatio = '16:9' | '9:16' | '1:1' | 'custom'
+export type NarrationMode = 'narrator' | 'dialogue' | 'mixed' | 'none'
+export type AnimationMode = 'off' | 'camera' | 'character'
+export type VisualStylePreset =
+  | 'auto'
+  | 'illustrated_2d'
+  | 'cinematic_realistic'
+  | 'anime'
+  | 'editorial_infographic'
+  | 'minimal_motion'
+
+export interface ProductionProfile {
+  content_type: ContentType
+  input_mode: InputMode
+  aspect_ratio: AspectRatio
+  width: number
+  height: number
+  narration_mode: NarrationMode
+  uses_speech: boolean
+  has_lines: boolean
+  animation_mode: AnimationMode
+  uses_character_animation: boolean
+  visual_style_preset: VisualStylePreset
+  style_id: string
+  target_duration_sec: number
+}
+
 export interface Meta {
   genre: string
   additional_genres: string[]
@@ -214,11 +249,18 @@ export interface Meta {
   style: string
   audience: string
   target_minutes: number
+  target_duration_sec?: number
   estimated_chapters: number
   tone: string
   ending: string
   restrictions: string
   instructions: string
+  content_type?: ContentType
+  input_mode?: InputMode
+  aspect_ratio?: AspectRatio
+  narration_mode?: NarrationMode
+  animation_mode?: AnimationMode
+  visual_style_preset?: VisualStylePreset
   image_provider?: string
   pacing?: string
   speech_provider?: string
@@ -527,6 +569,7 @@ export interface Guide {
   scope: string
   state:
     | 'empty_idea'
+    | 'idea_needs_script'
     | 'proposal_pending'
     | 'needs_assets'
     | 'needs_review'
@@ -540,6 +583,7 @@ export interface Guide {
   detail_label: string
   primary_action: GuideAction
   cost_notice: string
+  production_profile?: ProductionProfile
   last_export: GuideLastExport
   affected: GuideAffected
   scenes: GuideScene[]
@@ -688,14 +732,20 @@ export const providers = {
   mock: 'Mô phỏng kiểm thử',
 }
 export const genres = [
+  'Giáo dục',
+  'Khoa học',
+  'Tài liệu',
+  'Công nghệ',
+  'Đời sống',
+  'Lịch sử',
+  'Nghệ thuật',
+  'Giới thiệu sản phẩm',
   'Lãng mạn',
   'Học đường',
   'Kinh dị',
   'Bí ẩn',
   'Trinh thám',
   'Kỳ ảo',
-  'Tu tiên',
-  'Chuyển sinh',
   'Khoa học viễn tưởng',
   'Sinh tồn',
   'Kết hợp',
@@ -761,8 +811,6 @@ export const formatClock = (sec: number) => {
 }
 const SPEAKER_FALLBACKS: Record<string, string> = {
   narrator: 'Người kể',
-  'mother-mimic': 'Giọng giả mẹ',
-  'father-mimic': 'Giọng giả cha',
   mother: 'Mẹ',
   father: 'Cha',
 }

@@ -181,3 +181,36 @@ Each row includes one warm-up followed by three runs of five Vietnamese utteranc
 2. Test Vietnamese Piper and verified-free Gemini voices. Compare local ASR timing against human annotations before claiming 200 ms alignment accuracy.
 3. Review quota and retry handling, workspace path boundaries and long FFmpeg timelines. Very large compilations can hit memory or command-length limits.
 4. Interactive Kdenlive GUI spot-check on Wayland is recommended for the newly populated native 272-cue `.kdenlive{uuid}.ass` sidecar (prior Wayland GUI verification was on commit `96e7185`; new file is verified headless via `melt 7.42.0`). Full-movie re-render of *Then Cửa Giữ Hồn* awaits human voice-acting approval for V2.1 so the final MP4 matches the updated timeline Shot 2 & 4 title cues. GPU rendering and Windows acceptance remain unverified.
+
+
+---
+
+## Continuous Product Reinvention, Generalization & End-User Acceptance (2026-12-13)
+
+### 1. Architectural Generalization & Adaptive Pipeline
+- **Multi-Dimensional Adaptive Metadata (`backend/models.py`):** Added independent `content_type` (`story`, `series`, `explainer`, `documentary`, `short_social`, `visual_only`), `input_mode` (`idea`, `script`, `educational_brief`, `visual_only`), `aspect_ratio` (`16:9`, `9:16`, `1:1`, `custom`), `narration_mode` (`narrator`, `dialogue`, `mixed`, `none`), `animation_mode` (`off`, `camera`, `character`), `visual_style_preset` (`auto`, `illustrated_2d`, `cinematic_realistic`, `anime`, `editorial_infographic`, `minimal_motion`), and `target_duration_sec`, plus `resolve_production_profile()` preserving 100% backward compatibility with *Then Cửa Giữ Hồn*.
+- **Removed Global Hardcodes:** Removed default horror genre (`"Kinh dị"`), decoupled 2D-cel style negatives (`media.style_negatives_for()`), neutralized naming priorities (`backend/naming.py`), prompts (`prompts/{story,visual,audio}/director.txt`), speaker fallbacks (`frontend/src/types.ts`), and Expert/Creator UI placeholders (`CreatorAssistant.tsx`, `Production.tsx`).
+- **Intent-Aware Authoring (`backend/story.py`, `backend/guide.py`, `backend/api.py`):**
+  - `idea` mode stores user ideas cleanly (`state="idea_needs_script"`) and invokes `POST /api/work/project/develop-idea` (`agents.execute`) rather than reading raw prompts aloud.
+  - `educational_brief` prevents `Phần 1:` / `Bước 1:` headings from turning into fictional dialogue characters and skips facial lip-sync.
+  - `visual_only` / `narration_mode="none"` creates timed visual beats with zero TTS calls, aspect-safe subtitle wrapping (`captions.max_line_for_canvas`: 24/32/42 chars for `9:16`/`1:1`/`16:9`), and aspect-adaptive ASS font size & vertical Shorts safe margins (`backend/timeline.py`).
+- **General Editorial Visual Renderer (`backend/visual_cards.py`):** Replaced purple polygon placeholders with honest aspect-aware draft slates (`placeholder=True`) and 4 genuinely general, zero-overlap Vietnamese editorial visual layouts (`placeholder=False`, `source="editorial_graphic"`).
+
+### 2. Independent Creator Mode & Confirmed Bug Fixes
+- **Full Creator Independence:** Added `POST /api/work/project/settings` (`FilmSettingsModal`), `POST /api/work/voices/assign` + `GET /api/work/voices/presets` (`VoicesModal` with per-speaker VieNeu auditioning via `profile_id`), `POST /api/work/shot/generate-image` (`SceneInspector` AI image + instant editorial graphic + visual candidate promotion), and `POST /api/work/audio/soundtrack` (`SoundtrackModal` local import or NumPy ambient synthesis with auto-ducking & timeline duration sync).
+- **Confirmed Defect Closures (8.1–8.10 + Adversarial Critic Findings):**
+  - Enforced Single-Primary-Action hierarchy across Home, Workspace, Drawers, and Modals.
+  - Isolated historical export `draft_placeholders` strictly to the exported manifest (`backend/guide.py`), preventing later working-draft edits from mutating past export status.
+  - Exposed explicit `melt_load_ok` and `melt_render_status` (`not_run`/`passed`/`failed`) in `backend/kdenlive.py`.
+  - Recorded dirty working tree hashes (`<sha>-dirty-<8char>`) in `bundle-manifest.json` (`app_revision`) and normalized `kdenlive_summary.path` + `kdenlive_validation.path` to relative `output/...` paths.
+  - Caught `filelock.Timeout` before `OSError` in `POST /api/open` (`backend/api.py` + `backend/ux_errors.py`) so workspace lock conflicts never trigger false corrupt-project repair dialogs.
+  - Prevented silent `V4` `visual_title` clip duplication on repeated `timeline.build()` rebuilds and added canvas dimensions to `caption_basis` so `16:9 → 9:16` switches re-wrap subtitles cleanly.
+
+### 3. Verified Multi-Genre Real Benchmark Outputs (Zero Placeholders, MLT Equivalence Verified)
+1. **B1 — `Tín Hiệu Từ Đáy Biển` (`16:9` `1920×1080`, `57.33s`, `11.05 MB`):** Sci-fi mystery narrative short with 3 distinct VieNeu-TTS v3 Turbo voices (`Trúc Ly`, `Ngọc Huyền`, `Quốc Tuấn`), 5 coherent AGY cinematic stills, Faster-Whisper subtitles, ducked mystery ambient soundtrack; `integrity=VALID`, `freshness=CURRENT`, `draft_placeholders=False`, `melt_load_ok=True`, `melt_render_status=passed`, `equivalence_ok=True`.
+2. **B2 — `Vì Sao Bầu Trời Có Màu Xanh?` (`16:9` `1920×1080`, `36.81s`, `1.10 MB`):** Science explainer (`animation_mode=off`, 0 characters, 0 lip-sync) with 4 general Vietnamese editorial visual cards, VieNeu narration, Faster-Whisper subtitles, calm ducked soundtrack; `integrity=VALID`, `freshness=CURRENT`, `draft_placeholders=False`, `melt_load_ok=True`, `melt_render_status=passed`, `equivalence_ok=True`.
+3. **B3 — `Nhịp Đêm Phố Cổ` (`9:16` `1080×1920`, `22.0s`, `6.53 MB`):** Native vertical silent visual showcase (`narration_mode=none`, 0 TTS calls, 0 lip-sync) with 4 AGY 9:16 atmospheric night stills, smooth Ken Burns camera motion, vertical-safe captions, cinematic ambient bed; `integrity=VALID`, `freshness=CURRENT`, `draft_placeholders=False`, `melt_load_ok=True`, `melt_render_status=passed`, `equivalence_ok=True`.
+
+### 4. Known Remaining Limitations & Human Validation Boundary
+- **Codex Adversarial Review Deferred (Quota Policy):** Codex 5-hour window reached `5%` remaining (`usedPercent=95`, resets `2026-12-13T05:20:59+07:00`) after the initial read-only Generalization Audit. Per user authorization (Option 2: AGY takeover), execution and an isolated Adversarial End-User Product Critic review ran on AGY (`useG1Credits=false`); all 9 P0/P1 findings from that review were fixed and regression-tested.
+- **Human Acceptance Gate (`READY_FOR_USER_VALIDATION`):** Subjective listening quality of Vietnamese voice acting, real human non-technical usability testing, interactive Kdenlive GUI opening on the new multi-genre bundles, and Windows on-device acceptance remain subject to human validation.

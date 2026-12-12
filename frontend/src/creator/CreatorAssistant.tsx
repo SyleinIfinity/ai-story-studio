@@ -387,7 +387,7 @@ export function CreatorAssistant({
           rows={2}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
-          placeholder="Ví dụ: Làm lời của Nương trầm và dứt khoát hơn…"
+          placeholder="Ví dụ: Làm lời người kể trầm ấm và chậm rãi hơn…"
           disabled={!con.ready}
         />
         <button

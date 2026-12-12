@@ -103,16 +103,16 @@ def test_creator_mode_idea_to_real_short_video_and_incremental_update(tmp_path, 
             # 1. Default launch lands directly in Creator Mode (Home · Phim của tôi)
             t0 = time.monotonic()
             page.goto(f"http://127.0.0.1:{api.port}/#launch={api.ticket}")
-            page.get_by_role("heading", name="Viết câu chuyện của bạn, biến thành phim.").wait_for()
+            page.get_by_role("heading", name="Tạo video theo cách bạn muốn.").wait_for()
 
             # Enter a real short 2-paragraph Vietnamese story (no JSON, no studios, no Terminal)
             story_text = (
                 "Đêm mưa nhẹ rơi ngoài hiên nhà gỗ.\n\n"
                 "Minh bật ngọn đèn dầu và mở trang nhật ký cũ."
             )
-            page.get_by_label("Nội dung câu chuyện hoặc ý tưởng").fill(story_text)
-            page.get_by_label("Tên phim (tùy chọn)").fill("Đêm mưa hiên gỗ")
-            page.get_by_role("button", name="Tạo phim từ ý tưởng này").click()
+            page.get_by_label("Dán kịch bản hoặc câu chuyện đã viết").fill(story_text)
+            page.get_by_label("Tên video (tùy chọn)").fill("Đêm mưa hiên gỗ")
+            page.get_by_role("button", name="Chia cảnh & làm phim").click()
 
             # 2. Lands directly inside Unified Movie Workspace with structured scenes
             page.locator(".cr-workspace-shell").wait_for(timeout=15000)

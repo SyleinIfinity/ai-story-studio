@@ -6,7 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .media import STYLE_NEGATIVES, available, binary
+from .media import STYLE_NEGATIVES, available, binary, style_negatives_for
 from .models import Proposal, Session, Shot, now, uid
 from . import skills as skill_loader
 from .storage import (
@@ -303,7 +303,12 @@ def context(c, cid, seg, selection):
     return dict(
         visual_style=ch.style or c.metadata.visual_style,
         style_id=c.metadata.style_id,
-        prohibited_styles=STYLE_NEGATIVES,
+        content_type=c.metadata.content_type,
+        aspect_ratio=c.metadata.aspect_ratio,
+        narration_mode=c.metadata.narration_mode,
+        animation_mode=c.metadata.animation_mode,
+        visual_style_preset=c.metadata.visual_style_preset,
+        prohibited_styles=style_negatives_for(c.metadata),
         storyboard=[
             sh.model_dump() for sh in ch.storyboard if not seg or sh.segment_id == seg
         ][:16],

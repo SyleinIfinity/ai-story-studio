@@ -39,7 +39,7 @@ import { Assistant, Jobs } from './Assistant'
 import { HistoryPanel } from './HistoryPanel'
 import { SettingsPanel } from './Settings'
 import { Context, type Desk } from './context'
-import { CreatorHome } from './creator/CreatorHome'
+import { CreatorHome, type QuickStartOptions } from './creator/CreatorHome'
 import { MovieWorkspace } from './creator/MovieWorkspace'
 
 export default function App() {
@@ -131,25 +131,34 @@ export default function App() {
       .catch((e) => notify(friendlyError(e).message, true))
       .finally(() => B((n) => n - 1))
   }
-  const quickStartMovie = async (
-    title: string,
-    idea: string,
-    kind: 'OneShot' | 'Series',
-  ) => {
+  const quickStartMovie = async (opts: QuickStartOptions) => {
     const picked = await api<{ grant?: string; path?: string }>('pick', {
       kind: 'folder',
     })
     if (!picked.grant) return
     const next = await api<Workspace>('work/project/quick-draft', {
       grant: picked.grant,
-      title: title || undefined,
-      idea,
-      kind,
+      title: opts.title || undefined,
+      idea: opts.input_mode === 'idea' ? opts.text : undefined,
+      manuscript: opts.input_mode !== 'idea' ? opts.text : undefined,
+      text: opts.text,
+      kind: opts.kind,
+      content_type: opts.content_type,
+      input_mode: opts.input_mode,
+      aspect_ratio: opts.aspect_ratio,
+      narration_mode: opts.narration_mode,
+      animation_mode: opts.animation_mode,
+      visual_style_preset: opts.visual_style_preset,
+      target_duration_sec: opts.target_duration_sec,
       subfolder: true,
     })
     enter(next, 'story')
     await refresh()
-    notify('Đã tạo phim mới và chia cảnh sẵn sàng.')
+    notify(
+      opts.input_mode === 'idea'
+        ? 'Đã lưu ý tưởng phim. Bạn có thể nhờ AI phát triển kịch bản ngay.'
+        : 'Đã tạo dự án và chia cảnh sẵn sàng.',
+    )
   }
   useEffect(() => {
     let closed = false
@@ -736,9 +745,7 @@ export default function App() {
           <CreatorHome
             home={home}
             busy={busy > 0}
-            onQuickStart={(title, idea, kind) =>
-              run(() => quickStartMovie(title, idea, kind))
-            }
+            onQuickStart={(opts) => run(() => quickStartMovie(opts))}
             onOpenFolder={() => run(() => open())}
             onOpenRecent={(path, auto) => {
               setAutoplayExport(Boolean(auto))

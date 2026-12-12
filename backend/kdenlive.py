@@ -1209,7 +1209,9 @@ def validate_project(
     # Headless MLT (`melt`) verification — run from `/` to prove launch-directory independence!
     melt_bin = shutil.which("melt") if run_melt else None
     melt_checked = False
+    melt_load_ok = False
     melt_render_ok = False
+    melt_render_status = "not_run"
     melt_render_duration_ms = 0
     melt_log = ""
     if melt_bin and not errors:
@@ -1234,6 +1236,7 @@ def validate_project(
             and "dlopen" not in ln.lower()
         ]
         melt_checked = (probe_proc.returncode == 0) and (len(load_failures) == 0)
+        melt_load_ok = melt_checked
         melt_log = (raw_err or probe_proc.stdout or "")[-800:]
         if not melt_checked:
             detail = "; ".join(load_failures[:3]) if load_failures else f"exit={probe_proc.returncode}"
@@ -1241,6 +1244,7 @@ def validate_project(
 
         # 2) Optional representative MP4 render via melt from `/` to prove real visual+audio rendering!
         if melt_checked and render_sample_mp4 is not None:
+            melt_render_status = "failed"
             render_sample_mp4 = Path(render_sample_mp4).resolve()
             render_sample_mp4.parent.mkdir(parents=True, exist_ok=True)
             end_f = min(max(0, out_frames - 1), max(1, int(sample_frames) - 1))
@@ -1274,6 +1278,7 @@ def validate_project(
             ]
             if rproc.returncode == 0 and not r_failures and render_sample_mp4.is_file() and render_sample_mp4.stat().st_size > 1024:
                 melt_render_ok = True
+                melt_render_status = "passed"
                 ffprobe = shutil.which("ffprobe")
                 if ffprobe:
                     fp = subprocess.run(
@@ -1314,7 +1319,9 @@ def validate_project(
         "subtitle_files": subtitle_files,
         "subtitle_cue_count": subtitle_cue_count,
         "melt_checked": melt_checked,
+        "melt_load_ok": melt_load_ok,
         "melt_render_ok": melt_render_ok,
+        "melt_render_status": melt_render_status,
         "melt_render_duration_ms": melt_render_duration_ms,
         "warnings": warnings,
         "errors": errors,
