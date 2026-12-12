@@ -65,6 +65,8 @@ WORKSPACE_GITIGNORE = """# AI Story Studio — Workspace .gitignore (Local Git, 
 .studio/cache/
 .studio/logs/
 .studio/tasks/
+.studio/runs/
+.studio/receipts/
 .studio/versions/
 .studio/experiments/
 .studio/tmp/
@@ -372,6 +374,8 @@ def _ensure_local_exclude(resolved: Path) -> None:
         ".studio/*.lock",
         ".studio/pending.json",
         EDIT_SESSION_REL,
+        ".studio/runs/",
+        ".studio/receipts/",
         ".studio/cache/",
     ]
     existing = exclude.read_text(encoding="utf-8", errors="replace") if exclude.is_file() else ""
@@ -908,6 +912,11 @@ def history(root: Path | str, *, limit: int = 50, branch: str | None = None) -> 
             }
         )
     return entries
+
+
+def version_has_export(root, commit_id):
+    """Only called with full commit IDs returned by history."""
+    return _run_git(root, ["cat-file", "-e", commit_id + ":output/bundle-manifest.json"], check=False).returncode == 0
 
 
 def validate_ref(root: Path, ref: str) -> str:

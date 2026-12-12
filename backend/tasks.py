@@ -5,7 +5,7 @@ import subprocess
 import threading
 import time
 
-from . import git_service
+from . import git_service, ux_errors
 from .storage import StudioError, Waiting, atomic, encode, now, read_json, uid
 
 active = {}
@@ -28,6 +28,7 @@ class Job:
     def __init__(self, w, kind, params):
         self.w = w
         self.stop = threading.Event()
+        self.finished = threading.Event()
         self.used_cpu_fallback = False
         self.data = dict(
             id=uid(),
@@ -151,7 +152,7 @@ class Job:
                 result=result,
             )
         except Waiting as e:
-            self.data.update(status="waiting", message=str(e))
+            self.data.update(status="waiting", message=str(e), **ux_errors.translate(str(e)))
         except Cancelled as e:
             self.data.update(status="cancelled", message=str(e))
         except Exception as e:
@@ -172,6 +173,7 @@ class Job:
             finally:
                 with guard:
                     active.pop(self.data["id"], None)
+                    self.finished.set()
 
 
 def start(w, kind, params, fn):

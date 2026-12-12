@@ -15,7 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from . import media
+from . import animator, lipsync, media
 from .storage import StudioError, atomic, encode, fingerprint, now, read_json
 
 QA_APPROVALS_REL = "qa/approvals.json"
@@ -168,6 +168,8 @@ def build_fingerprints(c, *, root: Path) -> dict[str, str]:
         {
             "style_id": c.metadata.style_id,
             "animation_profile": profile,
+            "engine_version": animator.ANIMATION_ENGINE_VERSION,
+            "rhubarb_version": lipsync.CONFIG_VERSION,
             "sprite_bytes": sprite_hash,
         }
     )
@@ -238,10 +240,18 @@ def build_fingerprints(c, *, root: Path) -> dict[str, str]:
                     "enabled": sh.mouth_animation_enabled,
                     "mouth_anchor": sh.mouth_anchor,
                     "eye_anchor": sh.eye_anchor,
+                    "brow_anchor": sh.brow_anchor,
+                    "jaw_anchor": sh.jaw_anchor,
                     "listener_eye_anchor": sh.listener_eye_anchor,
                     "character_id": sh.character_id,
                     "resting_mouth_state": sh.resting_mouth_state,
                     "shot_facing": sh.shot_facing,
+                    "head_pose": sh.head_pose,
+                    "expression_state": sh.expression_state,
+                    "expression_intensity": sh.expression_intensity,
+                    "expression_keyframes": [k.model_dump() for k in sh.expression_keyframes],
+                    "occlusion_config": sh.occlusion_config,
+                    "listener_acting": sh.listener_acting,
                     "emotion_valence": sh.emotion_valence,
                     "focus_lighting_strength": sh.focus_lighting_strength,
                     "profile": profile,
@@ -275,7 +285,12 @@ def bundle_input_fingerprints(c, chapter_ids: list[str], *, root: Path) -> dict[
             if key in all_fp:
                 needed[key] = all_fp[key]
         for sh in ch.storyboard:
-            if sh.mouth_animation_enabled or sh.eye_anchor or sh.listener_eye_anchor:
+            if (
+                sh.mouth_animation_enabled
+                or sh.eye_anchor
+                or sh.listener_eye_anchor
+                or sh.resting_mouth_state == "source_open_needs_plate"
+            ):
                 sk = f"shot-anim:{cid}:{sh.id}"
                 if sk in all_fp:
                     needed[sk] = all_fp[sk]
@@ -438,6 +453,19 @@ def evaluate_assets(w, c, *, generating_ids: set[str] | None = None) -> dict[str
     return results
 
 
+def scene_timings(c, chapter_ids):
+    """Capture editorial timing independently of synthesis dependencies."""
+    speech = media.selected_speech(c)
+    return {
+        f"scene-timing:{cid}:{s.id}": fingerprint([
+            [(line.id, line.pause_before_ms, line.pause_ms, line.speed,
+              speech[cid,line.id].id if (cid,line.id) in speech else "") for line in s.lines],
+            [(sh.id, sh.anticipation_ms, sh.reaction_hold_ms) for sh in c.chapters[cid].storyboard if sh.segment_id == s.id],
+        ])
+        for cid in chapter_ids for s in c.chapters[cid].segments
+    }
+
+
 def evaluate_bundle_freshness(
     w,
     c,
@@ -516,6 +544,14 @@ def evaluate_bundle_freshness(
                             "transitive_via": aid,
                         }
 
+    recorded_timings = bundle_manifest.get("scene_timings")
+    if isinstance(recorded_timings, dict):
+        live_timings = scene_timings(c, bundle_cids)
+        for dep in recorded_timings.keys() | live_timings.keys():
+            if live_timings.get(dep) != recorded_timings.get(dep):
+                reasons_by_dep[dep] = dict(dependency=dep, previous=recorded_timings.get(dep, ""),
+                                           current=live_timings.get(dep, ""), affected=bundle_manifest.get("stem",""),
+                                           reason="Nhịp dựng của cảnh đã thay đổi.", recommended_action="Cập nhật bản dựng.", transitive_via="")
     reasons: list[dict[str, Any]] = []
     for rdep, row in reasons_by_dep.items():
         cnt = via_counts.get(rdep, 0)

@@ -1,11 +1,15 @@
 import hashlib
+import json
 import os
 import shutil
+from contextlib import ExitStack
 from pathlib import Path
 from . import animator, captions, freshness, git_service, kdenlive, lipsync, naming
 
 from .media import (
     available,
+    usable_in_draft,
+    assigned_placeholders,
     selected_speech,
     FORMATS,
     TRACKS,
@@ -18,7 +22,7 @@ from .media import (
     timing_hash,
 )
 from .models import CameraKeyframe, Clip, Shot, Timeline, uid
-from .storage import StudioError, atomic, encode, fingerprint
+from .storage import Conflict, StudioError, atomic, encode, fingerprint
 
 
 def shot_boundaries(shots, segment, speech, start, end):
@@ -135,11 +139,13 @@ def build(p, c, cid, audio_only=False):
             cl.asset_id = a.id
             cl.segment_id = s.id
             cl.line_id = line.id
+            if line.speed is not None:
+                cl.speed = line.speed
             cl.duration_ms = max(1, round((a.duration_ms - cl.source_in_ms) / cl.speed))
             if a.source == "vieneu":
                 if not prev or prev.asset_id != a.id or not cl.source_in_ms:
                     cl.source_in_ms = max(0, a.parameters.get("leading_ms", 0) - 100)
-                if not prev or prev.asset_id != a.id:
+                if line.speed is None and (not prev or prev.asset_id != a.id):
                     cl.speed = (
                         c.voices[line.speaker].speed if line.speaker in c.voices else 1
                     )
@@ -228,6 +234,9 @@ def build(p, c, cid, audio_only=False):
         cuts = shot_boundaries(shotlist, s, speech, start, pos)
         last = start
         for idx, shot in enumerate(shotlist):
+            if not shot.asset_id:
+                shot.asset_id = next((cl.asset_id for cl in old.clips if cl.track == "V1" and cl.shot_id == shot.id
+                                      and any(a.id == cl.asset_id and available(a) for a in c.assets)), "")
             if not shot.asset_id and legacy_single and images:
                 shot.asset_id = images[-1].id
             if not shot.asset_id:
@@ -251,7 +260,7 @@ def build(p, c, cid, audio_only=False):
                 cl.start_ms = last
                 cl.duration_ms = duration
             source = next((a for a in c.assets if a.id == shot.asset_id), None)
-            if source and not available(source):
+            if source and not usable_in_draft(source):
                 raise StudioError("Cảnh sử dụng tài nguyên chưa được duyệt.")
             if shot.method == "video" and (not source or source.kind != "video"):
                 raise StudioError(
@@ -311,7 +320,7 @@ def build(p, c, cid, audio_only=False):
 
 def blockers(w, c, cid):
     ch = c.chapters[cid]
-    assets = {a.id: a for a in c.assets if available(a)}
+    assets = {a.id: a for a in c.assets if usable_in_draft(a)}
     failures = []
     for sh in ch.storyboard:
         if sh.asset_id not in assets and not any(
@@ -720,8 +729,8 @@ def _resolve_animated_shot_video(
     # Production render path STRICTLY enforces non-procedural animation & forbids silent fallback!
     eff_method = (
         profile.method
-        if profile.method in ("sprite_expression", "character_sprite")
-        else "sprite_expression"
+        if profile.method in ("layered_facial_rig", "sprite_expression", "character_sprite")
+        else "layered_facial_rig"
     )
     sprite_dir_raw = (profile.mouth_sprite_dir or "").strip()
     sprite_dir = None
@@ -754,6 +763,7 @@ def _resolve_animated_shot_video(
     seg_hash_inputs = []
     lipsync_cache_dir = w.path(".studio/cache/lipsync")
     allowed_any = False
+    had_eligible_dialogue = False
     eff_source_summary = "narration"
     eff_actual = ""
     eff_apparent = ""
@@ -794,6 +804,7 @@ def _resolve_animated_shot_video(
             )
             if not ok:
                 continue
+            had_eligible_dialogue = True
 
             # Load mouth cues from asset metadata (if precomputed) or local Rhubarb cache
             cues = None
@@ -845,6 +856,10 @@ def _resolve_animated_shot_video(
     # Keep animated MP4 at clean full-frame (1.0, 0.5, 0.5) so FFmpeg applies full 3+ keyframes & editorial effects AFTER facial compositing (0 px mouth drift + zero lost effects!)
     focus_start, focus_end = ((1.0, 0.5, 0.5), (1.0, 0.5, 0.5))
     pack = animator.load_character_sprite_pack(sprite_dir, target_char) if sprite_dir and target_char else None
+    expr_kfs = [
+        k.model_dump() if hasattr(k, "model_dump") else dict(k)
+        for k in (getattr(shot, "expression_keyframes", None) or [])
+    ]
     cache_payload = {
         "engine": animator.ANIMATION_ENGINE_VERSION,
         "rhubarb": lipsync.CONFIG_VERSION,
@@ -859,8 +874,13 @@ def _resolve_animated_shot_video(
         "sprite_cfg": (
             {
                 "version": pack["version"],
+                "format": pack.get("format", "rgb_patch"),
                 "facing": pack["facing"],
+                "profile_facing": pack.get("profile_facing", "right"),
+                "supported_poses": list(pack.get("supported_poses") or []),
                 "has_moustache": pack["has_moustache"],
+                "lip_width_ratio": pack.get("lip_width_ratio", 1.0),
+                "jaw_drop_px": pack.get("jaw_drop_px", 4.0),
                 "scale_boost": pack["scale_boost"],
                 "y_bias": pack["y_bias"],
             }
@@ -871,21 +891,35 @@ def _resolve_animated_shot_video(
         "visible": list(shot.visible_characters),
         "mouth_anchor": shot.mouth_anchor,
         "eye_anchor": shot.eye_anchor,
+        "brow_anchor": getattr(shot, "brow_anchor", None),
+        "jaw_anchor": getattr(shot, "jaw_anchor", None),
         "listener_eye_anchor": getattr(shot, "listener_eye_anchor", None),
         "resting_mouth_state": getattr(shot, "resting_mouth_state", "closed"),
         "shot_facing": getattr(shot, "shot_facing", ""),
+        "head_pose": getattr(shot, "head_pose", ""),
+        "expression_state": getattr(shot, "expression_state", ""),
+        "expression_intensity": float(getattr(shot, "expression_intensity", 0.6)),
+        "expression_keyframes": expr_kfs,
+        "occlusion_config": getattr(shot, "occlusion_config", None),
+        "listener_acting": getattr(shot, "listener_acting", None),
         "emotion_valence": float(getattr(shot, "emotion_valence", 0.0)),
         "focus_lighting_strength": float(getattr(shot, "focus_lighting_strength", 0.0)),
         "segments": seg_hash_inputs,
     }
     cache_key = hashlib.sha256(fingerprint(cache_payload).encode()).hexdigest()[:24]
     cache_mp4 = w.path(f".studio/cache/animated_shots/{cache_key}.mp4")
-    if cache_mp4.is_file() and cache_mp4.stat().st_size > 1024:
-        return cache_mp4
+    cache_meta = w.path(f".studio/cache/animated_shots/{cache_key}.meta.json")
+    if cache_mp4.is_file() and cache_mp4.stat().st_size > 1024 and cache_meta.is_file():
+        try:
+            json.loads(cache_meta.read_text(encoding="utf-8"))
+            return cache_mp4
+        except (OSError, ValueError):
+            pass
 
     tmp_mp4 = cache_mp4.with_name(f".{cache_key}.{os.getpid()}.tmp.mp4")
+    tmp_meta = cache_meta.with_name(f".{cache_key}.{os.getpid()}.tmp.meta.json")
     try:
-        animator.render_animated_shot(
+        render_meta = animator.render_animated_shot(
             src_path,
             tmp_mp4,
             cl.duration_ms / 1000.0,
@@ -900,24 +934,42 @@ def _resolve_animated_shot_video(
             target_character=target_char,
             mouth_anchor=shot.mouth_anchor,
             eye_anchor=shot.eye_anchor,
+            brow_anchor=getattr(shot, "brow_anchor", None),
+            jaw_anchor=getattr(shot, "jaw_anchor", None),
             listener_eye_anchor=getattr(shot, "listener_eye_anchor", None),
             animation_method=eff_method,
             sprite_dir=sprite_dir,
             forbid_procedural_fallback=True,
             resting_mouth_state=getattr(shot, "resting_mouth_state", "closed"),
             shot_facing=getattr(shot, "shot_facing", "") or str((shot.mouth_anchor or {}).get("facing") or ""),
+            head_pose=getattr(shot, "head_pose", ""),
+            expression_state=getattr(shot, "expression_state", ""),
+            expression_intensity=float(getattr(shot, "expression_intensity", 0.6)),
+            expression_keyframes=expr_kfs or None,
+            occlusion_config=getattr(shot, "occlusion_config", None),
+            listener_acting=getattr(shot, "listener_acting", None),
             enable_blink=profile.enable_blink,
             enable_breathing=profile.enable_camera_shift_breathing,
             enable_micro_expression=profile.enable_micro_expression,
+            enable_jaw_deformation=getattr(profile, "enable_jaw_deformation", True),
             emotion_valence=float(getattr(shot, "emotion_valence", 0.0)),
             focus_start=focus_start,
             focus_end=focus_end,
             focus_lighting_strength=float(getattr(shot, "focus_lighting_strength", 0.0)),
             crf=crf,
         )
+        render_meta["shot_id"] = shot.id
+        expected_anim = bool(shot.mouth_animation_enabled and (allowed_any or had_eligible_dialogue))
+        render_meta["expected_mouth_animation"] = expected_anim
+        render_meta["static_fallback_warning"] = bool(
+            expected_anim and not render_meta.get("mouth_animated")
+        )
+        tmp_meta.write_text(json.dumps(render_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp_mp4, cache_mp4)
+        os.replace(tmp_meta, cache_meta)
     except Exception:
         tmp_mp4.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
         raise
     return cache_mp4
 
@@ -958,7 +1010,7 @@ def compile_render(w, c, req, tmp, animated_out=None):
         height = max(2, round(height * scale / 2) * 2)
     fps = setting.fps
     duration = total / 1000
-    assets = {a.id: a for a in c.assets if available(a)}
+    assets = {a.id: a for a in c.assets if usable_in_draft(a)}
     args = [
         binary("ffmpeg"),
         "-nostdin",
@@ -1229,6 +1281,7 @@ def build_output_bundle_manifest(
     chapter_ids=None,
     input_git_commit="",
     input_git_branch="",
+    release_approved=False,
     kd_export=None,
     kd_validation=None,
     mp4_duration_ms=0,
@@ -1242,7 +1295,7 @@ def build_output_bundle_manifest(
         fp = w.path(rel)
         exists = fp.is_file()
         size = fp.stat().st_size if exists else 0
-        sha = filehash(fp) if exists and size > 0 else ""
+        sha = filehash(fp) if exists else ""
         if not exists or (key != "srt" and size == 0):
             all_present = False
         row = {"path": rel, "exists": exists, "size_bytes": size, "sha256": sha}
@@ -1294,10 +1347,21 @@ def build_output_bundle_manifest(
         "input_git_branch": input_git_branch,
         "app_revision": _app_git_revision(),
         "input_fingerprints": input_fps,
+        "scene_timings": freshness.scene_timings(c,cids),
         "style_id": c.metadata.style_id,
         "animation_profile": c.metadata.animation_profile.model_dump(),
         "render_settings": c.render.model_dump(),
         "deliverables": deliverables,
+        "deliverable_provenance": {
+            key: {
+                "input_git_commit": input_git_commit,
+                "sha256": row["sha256"],
+                "rendered_at": bundle["timestamp_iso"],
+            }
+            for key, row in deliverables.items()
+        },
+        "draft_placeholders": assigned_placeholders(c, cids),
+        "release_status": "released" if release_approved and not assigned_placeholders(c, cids) else "candidate",
         "sidecars": sidecars,
         "duration_diff_ms": dur_diff,
         "duration_consistent": dur_ok,
@@ -1333,7 +1397,18 @@ def output_bundle_status(w, c=None, *, asset_states=None):
             },
             "errors": ["Chưa có bộ 4 sản phẩm đầu ra trong output/."],
         }
-    data = read_json(manifest_path)
+    try:
+        data = read_json(manifest_path)
+        if not isinstance(data, dict) or not isinstance(data.get("deliverables"), dict):
+            raise ValueError()
+        return _inspect_output(w, c, asset_states, data)
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, StudioError):
+        return dict(exists=True, valid=False, integrity="INVALID", freshness="UNKNOWN", qa_approvals=[],
+                    deliverables={}, sidecars={}, externally_modified_files=[], changed_dependencies=[],
+                    freshness_reasons=[], errors=["Không đọc được thông tin bản xuất."])
+
+
+def _inspect_output(w, c, asset_states, data):
     errors = []
     missing_any = False
     modified_files = []
@@ -1501,6 +1576,8 @@ def render(job, req):
         git_service.preflight(w.root, allow_uninitialized=True)
     with w.mutex, w.lock():
         p, c, rev = w.load()
+        if req.get("expected_revision") is not None and req["expected_revision"] != rev:
+            raise Conflict("Bản đang sửa đã thay đổi trước khi kết xuất.")
         if is_final_bundle:
             # Protect externally edited Kdenlive / output deliverables before overwriting!
             prev_status = output_bundle_status(w, c)
@@ -1525,6 +1602,7 @@ def render(job, req):
 
     tmp = w.path(".studio/cache/" + uid())
     tmp.mkdir(parents=True)
+    publication = ExitStack()
     try:
         animated_map = {}
         args, total = compile_render(w, c, req, tmp, animated_out=animated_map)
@@ -1632,6 +1710,13 @@ def render(job, req):
         )
         staged_ass = Path(kd_export["native_subtitle_ass"]) if kd_export.get("native_subtitle_ass") else None
 
+        # Other edits may proceed throughout encoding. Once checked, hold both locks
+        # until the new bundle has been fully published or rollback has finished.
+        publication.enter_context(w.mutex)
+        publication.enter_context(w.lock())
+        if w.load_unlocked()[2] != rev:
+            raise Conflict("Bản đang sửa đã thay đổi trong lúc kết xuất.")
+        job.check()
         # Capture previous bundle info for rollback & post-publish superseded cleanup
         prev_manifest_path = w.path("output/bundle-manifest.json")
         prev_manifest_bytes = prev_manifest_path.read_bytes() if prev_manifest_path.is_file() else None
@@ -1708,6 +1793,7 @@ def render(job, req):
                 chapter_ids=chapter_ids,
                 input_git_commit=input_git_commit,
                 input_git_branch=input_git_branch,
+                release_approved=req.get("release_approved", False),
                 kd_export=kd_export,
                 kd_validation=kd_validation,
                 mp4_duration_ms=mp4_dur,
@@ -1722,6 +1808,15 @@ def render(job, req):
 
             # Register new MP4 & WAV assets with deterministic dependency fingerprints
             input_fps = bundle_manifest["input_fingerprints"]
+            bundle_parameters = {
+                "revision": rev,
+                "bundle_stem": bundle["stem"],
+                "input_git_commit": input_git_commit,
+                "technical_valid": True,
+                "artistic_approval": "approved" if req.get("artistic_approved") else "pending",
+                "release_status": bundle_manifest["release_status"],
+                "lifecycle_status": "approved" if req.get("artistic_approved") else "candidate",
+            }
             wav_asset = register(
                 w,
                 w.path(bundle["wav"]),
@@ -1730,12 +1825,7 @@ def render(job, req):
                 "ffmpeg",
                 chapter_id=req["chapter_id"],
                 rel_path=bundle["wav"],
-                parameters={
-                    "revision": rev,
-                    "bundle_stem": bundle["stem"],
-                    "input_git_commit": input_git_commit,
-                    "lifecycle_status": "approved",
-                },
+                parameters=bundle_parameters,
             )
             wav_asset.deps = _mix_dependencies(c, chapter_ids, input_fps, collected_clips)
 
@@ -1748,13 +1838,7 @@ def render(job, req):
                 chapter_id=req["chapter_id"],
                 rel_path=bundle["mp4"],
                 dt=export_dt,
-                parameters={
-                    "revision": rev,
-                    "settings": c.render.model_dump(),
-                    "bundle_stem": bundle["stem"],
-                    "input_git_commit": input_git_commit,
-                    "lifecycle_status": "approved",
-                },
+                parameters={**bundle_parameters, "settings": c.render.model_dump()},
             )
             measure = tmp / "levels.txt"
             if measure.exists():
@@ -1788,6 +1872,8 @@ def render(job, req):
                 )
 
             # Publish final manifest atomically
+            if req.get("run_id"):
+                bundle_manifest["run_id"] = req["run_id"]
             atomic(w.path(bundle["manifest"]), encode(bundle_manifest))
 
             # Remove superseded previous bundle deliverables from output/ ONLY when preserved in Git!
@@ -1825,6 +1911,7 @@ def render(job, req):
 
         return {"asset_id": a.id, "path": a.path, "duration_ms": a.duration_ms, "bundle": bundle_manifest}
     finally:
+        publication.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
 

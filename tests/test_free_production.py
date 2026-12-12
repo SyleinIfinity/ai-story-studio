@@ -123,7 +123,12 @@ def test_flow_approval_accounting_and_matching(scene, tmp_path):
     batch(medium="image")
     ident = w.load()[1].production.requests[-1]["id"]
     w.mutate(lambda p, c: flow.settle(w, c, ident, 0, png))
-    assert w.load()[1].assets[-1].kind == "image"
+    settled_asset = w.load()[1].assets[-1]
+    assert settled_asset.kind == "image"
+    # If settled into candidate isolation over an already-assigned slot, promote it before re-checking.
+    if settled_asset.parameters.get("lifecycle_status") == "candidate":
+        from backend import lifecycle
+        lifecycle.promote_candidate(w, settled_asset.id, remove_superseded=False)
     # The accepted still is reusable after a project move.
     moved = w.root.rename(tmp_path / "moved")
     w = Workspace(moved)
@@ -169,11 +174,12 @@ def test_free_tts_fails_closed(monkeypatch, tmp_path):
 
 def test_codex_paid_credit_and_quota_gates():
     data = {
-        "primary": {"usedPercent": 99},
+        "primary": {"usedPercent": 95},
         "credits": {"hasCredits": False, "unlimited": False},
     }
     native.check_quota(data)
     for override in [
+        {"primary": {"usedPercent": 96}},
         {"primary": {"usedPercent": 100}},
         {"credits": None},
         {"credits": {"hasCredits": True}},
@@ -228,6 +234,7 @@ def test_agy_wire_protocol_and_restoration(scene, monkeypatch, tmp_path):
     w, cid = scene
     monkeypatch.setattr(agents, "DATA", tmp_path / "settings")
     monkeypatch.setattr(agents, "inspect_agent", lambda *_: {"ready": True})
+    monkeypatch.setattr(agents, "agy_quota", lambda: [{"group": "Gemini Models", "remaining": 0.5}])
     calls = []
 
     def reply(self, args, **kw):

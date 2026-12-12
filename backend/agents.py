@@ -86,6 +86,32 @@ def agy_quota():
     ]
 
 
+def agy_allowance_ready(quota, model=""):
+    # An unspecified CLI default can select any reported pool.
+    family = next((k for k in ("gemini", "claude", "gpt") if k in model.lower()), "")
+    try:
+        shared = {"all models", "global"}
+        groups = {q["group"].lower() for q in quota} - shared
+        selected = family or model.lower()
+        pools = {g for g in groups if not selected or selected in g}
+        applicable = [q for q in quota if q["group"].lower() in pools | shared]
+        return bool(pools) and all(
+            type(q["remaining"]) in (int, float) and 0.05 <= q["remaining"] <= 1
+            for q in applicable
+        )
+    except (TypeError, KeyError, AttributeError):
+        return False
+
+
+def check_agy_dispatch(model):
+    try:
+        quota = agy_quota()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        quota = []
+    if not agy_allowance_ready(quota, model):
+        raise Waiting("Hạn mức Antigravity chưa xác minh được hoặc còn dưới 5%. Hãy kiểm tra hạn mức rồi thử lại.")
+
+
 def inspect_agent(provider, check=False):
     installed = provider == "mock" or bool(shutil.which(provider))
     cached = prefs().get("connections", {}).get(provider, {})
@@ -111,7 +137,7 @@ def inspect_agent(provider, check=False):
             quota = agy_quota()
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             quota = []
-        ready = bool(quota)
+        ready = agy_allowance_ready(quota)
         account = "Google Antigravity" if ready else ""
         message = (
             "Đã xác thực qua hạn mức CLI"
@@ -414,7 +440,7 @@ def execute(job, req):
     provider = req["provider"]
     role = req["role"]
     model = req.get("model", "")
-    if not inspect_agent(provider)["ready"]:
+    if provider != "agy" and not inspect_agent(provider)["ready"]:
         raise Waiting("Cần kết nối AI Agent trước khi tạo nội dung.")
     s = session(w, role, provider, model)
     folder = DATA / "runs" / p.id / role
@@ -632,6 +658,8 @@ def execute(job, req):
                     args += ["--model", model]
                 if resume:
                     args += ["--conversation", resume]
+            if provider == "agy":
+                check_agy_dispatch(model)
             rc = job.process(
                 args,
                 cwd=folder,

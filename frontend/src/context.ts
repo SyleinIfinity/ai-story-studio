@@ -16,7 +16,7 @@ export interface Desk {
   notice: (s: string) => void
   dialog: (s: string) => void
   tasks: Task[]
-  task: (data: Record<string, unknown>) => Promise<void>
+  task: (data: Record<string, unknown>) => Promise<{ id: string }>
   command: (action: string, other?: object) => Promise<any>
   importFile: (kind: 'manuscript' | 'media', opts?: object) => Promise<void>
   selection: string

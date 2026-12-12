@@ -214,12 +214,25 @@ def _reference_edits(w, mapping, pack, new_pack, update_kdenlive, update_review_
         data = json.loads(original)
         linked = _json_links(data, mapping, w.root, path.parent, dest.parent)
         if path == w.path("output/bundle-manifest.json"):
+            # Render provenance describes historical inputs, even if their paths move.
+            for key in ("input_git_commit", "deliverable_provenance"):
+                if key in data:
+                    linked[key] = data[key]
             row = linked.get("deliverables", {}).get("kdenlive", {})
             project = w.path(row["path"]) if row.get("path") else None
             if project in edits:
                 if row.get("sha256") and media.filehash(project) != row["sha256"]:
                     raise StudioError("Dự án Kdenlive đã được chỉnh sửa bên ngoài.")
                 row.update(sha256=digest(edits[project]), size_bytes=len(edits[project]))
+                provenance = linked.get("deliverable_provenance", {})
+                kdenlive_provenance = provenance.get("kdenlive", {
+                    "input_git_commit": data.get("input_git_commit", ""),
+                    "rendered_at": data.get("timestamp_iso", ""),
+                })
+                linked["deliverable_provenance"] = {
+                    **provenance,
+                    "kdenlive": {**kdenlive_provenance, "sha256": row["sha256"], "relinked": True},
+                }
             profile = linked.get("animation_profile", {})
             if pack and pack != new_pack and (w.root / profile.get("mouth_sprite_dir", "")).resolve() == pack:
                 profile["mouth_sprite_dir"] = new_pack.relative_to(w.root).as_posix()

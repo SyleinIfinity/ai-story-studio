@@ -77,18 +77,56 @@ class Project(Model):
     language: str = "Tiếng Việt"
     created: str = Field(default_factory=now)
     chapters: list[ChapterRef] = Field(min_length=1)
+    scene_count: int = Field(0, ge=0)
+    cover_path: str = ""
+
+
+HeadPose = Literal[
+    "",
+    "front",
+    "three_quarter_left",
+    "three_quarter_right",
+    "downward_three_quarter",
+    "profile_left",
+    "profile_right",
+    "unsupported_pose",
+]
+ExpressionState = Literal[
+    "",
+    "neutral",
+    "fear",
+    "concern",
+    "sadness",
+    "pleading",
+    "anger",
+    "determination",
+    "suspicion",
+    "urgency",
+    "surprise",
+    "disbelief",
+    "relief",
+    "warmth",
+]
+
+
+class ExpressionKeyframe(Model):
+    time_s: float = Field(0.0, ge=0.0, le=3600.0)
+    state: ExpressionState = "neutral"
+    intensity: float = Field(0.6, ge=0.0, le=1.0)
 
 
 class AnimationProfile(Model):
-    version: str = Field("v2.1-sprite-expression", min_length=1, max_length=80)
+    version: str = Field("v3-layered-facial-rig", min_length=1, max_length=80)
     method: Literal[
+        "layered_facial_rig",
         "sprite_expression",
         "character_sprite",
         "procedural_benchmark_only",
-    ] = "sprite_expression"
+    ] = "layered_facial_rig"
     forbid_procedural_fallback: bool = True
     enable_blink: bool = True
     enable_micro_expression: bool = True
+    enable_jaw_deformation: bool = True
     enable_camera_shift_breathing: bool = False
     mouth_sprite_dir: str = Field("", max_length=500)
     style_id: str = Field("", max_length=80)
@@ -210,6 +248,7 @@ class Line(Model):
     text: str = Field(min_length=1)
     emotion: str = ""
     pause_before_ms: int = Field(0, ge=0, le=30000)
+    speed: float | None = Field(None, ge=0.5, le=2)
     pause_ms: int = Field(250, ge=0, le=60000)
     direction: VoiceDirection | None = None
 
@@ -290,11 +329,19 @@ class Shot(Model):
     mouth_animation_enabled: bool = False
     mouth_anchor: dict[str, float] | None = None
     eye_anchor: dict[str, float] | None = None
+    brow_anchor: dict[str, float] | None = None
+    jaw_anchor: dict[str, float] | None = None
     listener_eye_anchor: dict[str, float] | None = None
     character_id: str = ""
     animation_profile_version: str = ""
     resting_mouth_state: Literal["closed", "source_open_needs_plate"] = "closed"
     shot_facing: Literal["", "left", "right", "front"] = ""
+    head_pose: HeadPose = ""
+    expression_state: ExpressionState = ""
+    expression_intensity: float = Field(0.6, ge=0.0, le=1.0)
+    expression_keyframes: list[ExpressionKeyframe] = Field(default_factory=list)
+    occlusion_config: dict[str, object] | None = None
+    listener_acting: dict[str, object] | None = None
     emotion_valence: float = Field(0.0, ge=-1.0, le=1.0)
     focus_lighting_strength: float = Field(0.0, ge=0.0, le=0.5)
     asset_id: str = ""

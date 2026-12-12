@@ -207,6 +207,8 @@ def promote_candidate(w, candidate_id, supersedes=None, *, remove_superseded=Fal
                 git_service.require_trackable(w.root, candidate.path)
                 if candidate.parameters.get("lifecycle_status") in ("rejected", "superseded"):
                     raise StudioError("Ứng viên không còn khả dụng.")
+                if media.draft_card(candidate):
+                    raise StudioError("Bản nháp có hình tạm. Hãy chọn ảnh thay thế.")
                 target = candidate.parameters.get("candidate_target")
                 old_id = supersedes
                 if target:

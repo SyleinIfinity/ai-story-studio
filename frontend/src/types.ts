@@ -200,6 +200,11 @@ export interface Asset {
   kind: 'audio' | 'image' | 'video'
   duration_ms: number
   license: string
+  parameters?: Record<string, unknown>
+}
+export function isActiveTake(a: Asset): boolean {
+  const st = String(a.parameters?.lifecycle_status || '').toLowerCase()
+  return !['candidate', 'rejected', 'superseded', 'failed', 'generating'].includes(st)
 }
 export interface Meta {
   genre: string
@@ -407,6 +412,169 @@ export interface GitOverview {
   output_bundle: OutputBundleStatus
   active_jobs: boolean
 }
+export interface RecentSummary {
+  has_export: boolean
+  draft_changed: boolean
+  export_duration_sec?: number
+  export_label?: string
+  scene_count?: number
+  cover_url?: string
+  as_of?: string
+}
+export interface GuideAction {
+  id: string
+  label: string
+  kind: string
+  disabled: boolean
+  reason: string
+}
+export interface GuideLastExport {
+  draft_placeholders: boolean
+  exists: boolean
+  integrity: string
+  freshness: string
+  qa_approved: boolean
+  playable: boolean
+  mp4_url: string
+  wav_url: string
+  srt_url: string
+  kdenlive_path: string
+  duration_sec: number
+  created_at: string
+  label: string
+  chapter_ids: string[]
+  file_name: string
+}
+export interface GuideAffected {
+  missing_voices: number
+  stale_voices: number
+  missing_visuals: number
+  stale_visuals: number
+  pending_candidates: number
+  stale_compositions: number
+  affected_scene_ids: string[]
+  affected_scene_titles: string[]
+}
+export interface GuideScene {
+  segment_id: string
+  index: number
+  title: string
+  excerpt: string
+  thumb_url: string
+  line_count: number
+  voiced_count: number
+  shot_count: number
+  visual_count: number
+  duration_sec: number
+  status: string
+  status_label: string
+  has_pending_candidates: boolean
+  has_changes: boolean
+  active_voice_line_ids: string[]
+}
+export type RecoveryAction = 'configure_voice' | 'configure_provider' | 'review_quota' |
+  'choose_file' | 'review_export' | 'view_versions' | 'view_run' | 'resume_run' |
+  'review_changes' | 'open_settings' | 'open_agents'
+
+export interface GuideBlocker {
+  code: string
+  title: string
+  message: string
+  recovery_label: string
+  recovery_action: RecoveryAction
+}
+export interface GuidedRun {
+  paused_reason?: string
+  review_segment_id?: string
+  review_line_id?: string
+  id: string
+  chapter_id: string
+  kind: 'quick_create' | 'update_changed'
+  status: string
+  stage: string
+  stage_label: string
+  completed_steps: number
+  total_steps: number
+  progress_pct: number
+  completed_targets: string[]
+  remaining_targets: string[]
+  saved_summary: string
+  error?: {
+    error?: string
+    error_code?: string
+    user_title?: string
+    user_message?: string
+    recovery_label?: string
+    recovery_action?: RecoveryAction
+  } | null
+  created_at: string
+  updated_at: string
+  output_bundle?: Record<string, unknown> | null
+}
+export interface Guide {
+  draft_placeholders: boolean
+  undoable_task_id: string
+  update_preview: Pick<GuideAffected, 'missing_voices' | 'stale_voices' | 'missing_visuals' | 'stale_visuals'> & {
+    summary: string
+    first_blocked_scene_id: string
+    first_blocked_scene_title: string
+    first_blocked_shot_id: string
+    needs_visual_attention: boolean
+  }
+  chapter_id: string
+  chapter_title: string
+  revision: string
+  scope: string
+  state:
+    | 'empty_idea'
+    | 'proposal_pending'
+    | 'needs_assets'
+    | 'needs_review'
+    | 'draft_changed'
+    | 'ready_to_review_export'
+    | 'ready'
+    | 'running'
+    | 'blocked'
+    | 'damaged'
+  status_label: string
+  detail_label: string
+  primary_action: GuideAction
+  cost_notice: string
+  last_export: GuideLastExport
+  affected: GuideAffected
+  scenes: GuideScene[]
+  blocking_reasons: GuideBlocker[]
+  active_run: GuidedRun | null
+}
+export interface ProposalChangeItem {
+  id: string
+  domain: string
+  domain_label: string
+  action: string
+  title: string
+  scene_title: string
+  speaker: string
+  before: string
+  after: string
+  affected_lines: number
+}
+export interface ProposalChanges {
+  task_id: string
+  revision: string
+  summary: string
+  impact_summary: string
+  changes: ProposalChangeItem[]
+}
+export interface FriendlyVersion {
+  id: string
+  label: string
+  detail: string
+  time: string
+  created_at: string
+  files: string[]
+  is_current: boolean
+  has_export: boolean
+}
 export interface Workspace {
   project: Project
   content: Content
@@ -419,6 +587,8 @@ export interface Workspace {
   git?: GitStatus
   output_bundle?: OutputBundleStatus
   freshness?: RegenerationPlan
+  guide?: Guide
+  undo_available?: boolean
 }
 export interface Settings {
   vieneu_device: string
@@ -444,6 +614,7 @@ export interface Home {
     id: string
     kind: string
     opened: string
+    recent_summary?: RecentSummary
   }[]
   agents: Record<Agent, Connection>
   settings: Settings
@@ -581,6 +752,47 @@ export const stamp = (s: string) =>
   s ? new Date(s).toLocaleString('vi-VN') : 'Chưa kiểm tra'
 export const duration = (ms: number) =>
   (ms / 1000).toLocaleString('vi-VN', { maximumFractionDigits: 1 }) + ' giây'
+export const formatClock = (sec: number) => {
+  if (!sec || sec < 0) return '0:00'
+  const total = Math.round(sec)
+  const mins = Math.floor(total / 60)
+  const rem = total % 60
+  return `${mins}:${String(rem).padStart(2, '0')}`
+}
+const SPEAKER_FALLBACKS: Record<string, string> = {
+  narrator: 'Người kể',
+  'mother-mimic': 'Giọng giả mẹ',
+  'father-mimic': 'Giọng giả cha',
+  mother: 'Mẹ',
+  father: 'Cha',
+}
+export const displaySpeaker = (raw: string, w?: Workspace | null): string => {
+  const key = (raw || '').trim()
+  if (!key) return 'Người kể'
+  const low = key.toLowerCase()
+  const matched = w?.content.characters.find(
+    (ch) =>
+      ch.id.toLowerCase() === low ||
+      ch.name.toLowerCase() === low ||
+      ch.aliases.some((al) => al.toLowerCase() === low),
+  )
+  if (matched) return matched.name
+  return SPEAKER_FALLBACKS[low] || key
+}
+export const friendlyError = (err: unknown): { title: string; message: string; recovery?: string } => {
+  const details = (err as { details?: Record<string, unknown> })?.details
+  if (details && typeof details.user_message === 'string') {
+    return {
+      title: String(details.user_title || 'Thao tác chưa hoàn tất'),
+      message: details.user_message,
+      recovery: typeof details.recovery_label === 'string' ? details.recovery_label : undefined,
+    }
+  }
+  return {
+    title: 'Thao tác chưa hoàn tất',
+    message: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+  }
+}
 export const mediaUrl = (w: Workspace, a: string) =>
   '/api/work/media/' + w.project.id + '/' + a
 let activePath = ''

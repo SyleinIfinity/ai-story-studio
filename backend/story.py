@@ -230,3 +230,70 @@ def seed(w, kind):
         }
 
     w.mutate(fill)
+
+
+def quick_draft(p, c, cid, text=None):
+    """Structure the user's own words locally. Re-entry fills empty slots in place."""
+    from .models import Shot
+
+    if cid not in c.chapters:
+        raise StudioError("Không tìm thấy chương.")
+    ch = c.chapters[cid]
+    if text is not None and text.strip() != ch.manuscript.strip():
+        if ch.segments:
+            raise StudioError(
+                "Chương đã có cảnh. Hãy sửa từng cảnh để giữ các bản thu."
+            )
+        ch.manuscript = text.strip()
+    if not ch.segments:
+        ch.manuscript = ch.manuscript.strip() or c.metadata.idea.strip()
+        segment_text(ch)
+        for seg in ch.segments:
+            seg.title = " ".join(seg.manuscript.splitlines()[0].split()[:9]).strip(
+                " .!?…"
+            )
+            seg.lines = []
+    for seg in ch.segments:
+        if not seg.lines:
+            for paragraph in seg.manuscript.splitlines():
+                dialogue = re.fullmatch(r"\s*([\w][\w .'-]{0,35}):\s*(.+)", paragraph)
+                speaker, words = (
+                    dialogue.groups() if dialogue else ("narrator", paragraph)
+                )
+                for sentence in re.split(r"(?<=[.!?…])\s+", words.strip()):
+                    if sentence:
+                        seg.lines.append(
+                            Line(
+                                text=sentence,
+                                speaker=speaker.strip(),
+                                kind="dialogue" if dialogue else "narration",
+                            )
+                        )
+        if not seg.lines:
+            raise StudioError("Phân đoạn chưa có lời đọc.")
+        if not any(sh.segment_id == seg.id for sh in ch.storyboard):
+            existing = next(
+                (
+                    a
+                    for a in reversed(c.assets)
+                    if a.chapter_id == cid
+                    and a.segment_id == seg.id
+                    and a.category == "illustrations"
+                    and available(a)
+                ),
+                None,
+            )
+            first = seg.lines[0]
+            ch.storyboard.append(
+                Shot(
+                    segment_id=seg.id,
+                    description=seg.title,
+                    method="static",
+                    framing="Toàn cảnh 16:9",
+                    focus_subject=seg.title,
+                    active_speaker=first.speaker,
+                    narrative_purpose="Giới thiệu " + seg.title,
+                    prompt=seg.manuscript,
+                    asset_id=existing.id if existing else "",
+                )
+            )

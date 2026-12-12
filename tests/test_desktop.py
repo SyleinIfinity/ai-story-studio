@@ -44,7 +44,7 @@ def test_desktop_story_to_video(tmp_path, monkeypatch):
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("dialog", lambda d: d.accept())
-            page.goto(f"http://127.0.0.1:{api.port}/#launch={api.ticket}")
+            page.goto(f"http://127.0.0.1:{api.port}/?mode=expert#launch={api.ticket}")
             page.get_by_text("Đang hoạt động", exact=True).wait_for()
             button = lambda name: page.get_by_role("button", name=name, exact=True)
             button("Kết nối AI Agent").click()

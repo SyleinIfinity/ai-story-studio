@@ -180,64 +180,70 @@ export function SettingsPanel({
             />
             Tự động lưu khi chỉnh sửa
           </label>
-          <h3>Công cụ cục bộ</h3>
-          <div className="tool-list">
-            {['ffmpeg', 'ffprobe'].map((k) => (
-              <span key={k}>
-                <HardDrive />
-                {k === 'ffmpeg' ? 'FFmpeg' : 'FFprobe'} ·{' '}
-                {home[k as 'ffmpeg'] ? 'Sẵn sàng' : 'Chưa cài'}
-              </span>
-            ))}
-          </div>
-          <p>
-            VieNeu v3 Turbo ·{' '}
-            {home.media_policy.vieneu
-              ? home.media_policy.vieneu_version +
-                ' · ' +
-                Object.keys(home.media_policy.vieneu_voices).length +
-                ' giọng ngoại tuyến'
-              : 'Chưa cài mô hình'}
+          <p className="muted">
+            Giọng đọc tiếng Việt, phụ đề và dựng phim đều chạy trực tiếp trên máy tính của bạn, không phát sinh chi phí.
           </p>
-          {(['vieneu', 'whisper'] as const).map((engine) => {
-            const verified = home.media_policy[`${engine}_compute`]
-            const key = `${engine}_device` as const
-            return (
-              <Field
-                key={engine}
-                label={
-                  engine === 'vieneu'
-                    ? 'Thiết bị đọc VieNeu'
-                    : 'Thiết bị căn phụ đề'
-                }
-              >
-                <select
-                  value={settings[key]}
-                  onChange={(e) => S({ ...settings, [key]: e.target.value })}
-                >
-                  <option value="auto">
-                    Tự chọn · {verified?.automatic ? 'CUDA ' + verified.precision : 'CPU'}
-                  </option>
-                  <option value="cpu">
-                    CPU · {engine === 'vieneu' ? 'FP32' : 'INT8'}
-                  </option>
-                  <option value="cuda" disabled={!verified}>
-                    NVIDIA CUDA{verified ? '' : ' · chưa đạt kiểm định'}
-                  </option>
-                </select>
-              </Field>
-            )
-          })}
-          {home.media_policy.whisper_compute &&
-            (settings.whisper_device === 'cuda' ||
-              (settings.whisper_device === 'auto' && home.media_policy.whisper_compute.automatic)) && (
-              <Field label="Độ chính xác CUDA cho phụ đề">
-                <select
-                  value={settings.whisper_precision}
-                  onChange={(e) =>
-                    S({ ...settings, whisper_precision: e.target.value })
-                  }
-                >
+          <details className="advanced-disclosure">
+            <summary>Cài đặt kỹ thuật (Nâng cao)</summary>
+            <div className="advanced-disclosure-body">
+              <h3>Công cụ cục bộ</h3>
+              <div className="tool-list">
+                {['ffmpeg', 'ffprobe'].map((k) => (
+                  <span key={k}>
+                    <HardDrive />
+                    {k === 'ffmpeg' ? 'FFmpeg' : 'FFprobe'} ·{' '}
+                    {home[k as 'ffmpeg'] ? 'Sẵn sàng' : 'Chưa cài'}
+                  </span>
+                ))}
+              </div>
+              <p>
+                VieNeu v3 Turbo ·{' '}
+                {home.media_policy.vieneu
+                  ? home.media_policy.vieneu_version +
+                    ' · ' +
+                    Object.keys(home.media_policy.vieneu_voices).length +
+                    ' giọng ngoại tuyến'
+                  : 'Chưa cài mô hình'}
+              </p>
+              {(['vieneu', 'whisper'] as const).map((engine) => {
+                const verified = home.media_policy[`${engine}_compute`]
+                const key = `${engine}_device` as const
+                return (
+                  <Field
+                    key={engine}
+                    label={
+                      engine === 'vieneu'
+                        ? 'Thiết bị đọc VieNeu'
+                        : 'Thiết bị căn phụ đề'
+                    }
+                  >
+                    <select
+                      value={settings[key]}
+                      onChange={(e) => S({ ...settings, [key]: e.target.value })}
+                    >
+                      <option value="auto">
+                        Tự chọn · {verified?.automatic ? 'CUDA ' + verified.precision : 'CPU'}
+                      </option>
+                      <option value="cpu">
+                        CPU · {engine === 'vieneu' ? 'FP32' : 'INT8'}
+                      </option>
+                      <option value="cuda" disabled={!verified}>
+                        NVIDIA CUDA{verified ? '' : ' · chưa đạt kiểm định'}
+                      </option>
+                    </select>
+                  </Field>
+                )
+              })}
+              {home.media_policy.whisper_compute &&
+                (settings.whisper_device === 'cuda' ||
+                  (settings.whisper_device === 'auto' && home.media_policy.whisper_compute.automatic)) && (
+                  <Field label="Độ chính xác CUDA cho phụ đề">
+                    <select
+                      value={settings.whisper_precision}
+                      onChange={(e) =>
+                        S({ ...settings, whisper_precision: e.target.value })
+                      }
+                    >
                   <option value="auto">Tự chọn</option>
                   {home.media_policy.whisper_compute.precisions.map((v) => (
                     <option key={v} value={v}>
@@ -282,6 +288,8 @@ export function SettingsPanel({
             hạn mức trước mỗi lần tạo. Video AI dùng Google Flow.
           </p>
           <p>Mô phỏng chỉ hoạt động khi chọn Agent mô phỏng kiểm thử.</p>
+            </div>
+          </details>
         </>
       )}
       <footer>

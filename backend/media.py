@@ -88,7 +88,7 @@ def filehash(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def register(w, file, category, title, source, license="", existing=(), **kwargs):
+def register(w, file, category, title, source, license="", existing=(), created_paths=None, **kwargs):
     kind, duration = probe(file)
     if (
         category
@@ -162,6 +162,8 @@ def register(w, file, category, title, source, license="", existing=(), **kwargs
                 if dest.exists() and filehash(dest) != checksum:
                     raise StudioError("Đường dẫn tài nguyên đã có nội dung khác.")
                 if not dest.exists():
+                    if created_paths is not None:
+                        created_paths.add(dest)
                     shutil.copyfile(file, dest)
     return Asset(
         id=ident,
@@ -266,7 +268,53 @@ def dependencies(c):
 
 
 def available(asset):
-    return asset.parameters.get("lifecycle_status") not in ("candidate", "rejected", "superseded", "failed", "generating")
+    return str(asset.parameters.get("lifecycle_status", "")).lower() not in ("candidate", "rejected", "superseded", "failed", "generating")
+
+
+def draft_card(asset):
+    return asset.source == "local_scene_art" and asset.parameters.get("placeholder") is True
+
+
+def usable_in_draft(asset):
+    return available(asset) or (
+        draft_card(asset) and asset.parameters.get("lifecycle_status") == "candidate"
+    )
+
+
+def assigned_placeholders(content, chapter_ids):
+    placeholder_assets = [
+        a for a in content.assets
+        if a.parameters.get("placeholder") or a.source == "local_scene_art"
+    ]
+    placeholder_ids = {a.id for a in placeholder_assets}
+    placeholder_paths = {a.path for a in placeholder_assets if a.path}
+    placeholder_hashes = {
+        h for a in placeholder_assets
+        if (h := a.parameters.get("sha256"))
+    }
+    by_id = {a.id: a for a in content.assets}
+
+    def is_placeholder(asset_id: str) -> bool:
+        if not asset_id:
+            return False
+        if asset_id in placeholder_ids:
+            return True
+        asset = by_id.get(asset_id)
+        if not asset:
+            return False
+        if asset.path and asset.path in placeholder_paths:
+            return True
+        sha = asset.parameters.get("sha256")
+        return bool(sha and sha in placeholder_hashes)
+
+    for cid in chapter_ids:
+        chapter = content.chapters[cid]
+        if any(is_placeholder(sh.asset_id) for sh in chapter.storyboard) or any(
+            cl.enabled and cl.track == "V1" and is_placeholder(cl.asset_id)
+            for cl in chapter.timeline.clips
+        ):
+            return True
+    return False
 
 
 def selected_speech(content):
@@ -319,6 +367,7 @@ def timing_hash(c, cid):
                 getattr(l, "pause_before_ms", 0),
                 l.pause_ms,
                 latest.get(l.id),
+                *([l.speed] if l.speed is not None else []),
             )
             for s in ch.segments
             for l in s.lines
@@ -699,7 +748,14 @@ def shot_prompt(content, chapter, segment, shot):
     return "\n".join(field for field in fields if field)
 
 
-def generate(job, req):
+def default_voice_preset(worker):
+    bank = (worker.info or {}).get("voices", {}) if worker else {}
+    return "Trúc Ly" if "Trúc Ly" in bank else next(iter(bank), "")
+
+
+def generate(job, req, *, worker=None):
+    if worker is not None:
+        return _generate(job, req, worker)
     if req["provider"] == "vieneu":
         with vieneu.Worker(job) as worker:
             return _generate(job, req, worker)
@@ -711,10 +767,10 @@ def _generate(job, req, worker=None):
     changed_paths = set()
     complete = False
     try:
-        _generate_assets(job, req, worker, made, changed_paths)
+        revision = _generate_assets(job, req, worker, made, changed_paths)
         job.check()
         complete = True
-        return {"assets": made}
+        return {"assets": made, **({"revision":revision} if req.get("expected_revision") else {})}
     finally:
         if made:
             mode = req["media"]
@@ -734,7 +790,11 @@ def _generate(job, req, worker=None):
 
 def _generate_assets(job, req, worker, made, changed_paths):
     w = job.w
-    p, c, _ = w.load()
+    p, c, current_revision = w.load()
+    revision = req.get("expected_revision")
+    if revision is not None and revision != current_revision:
+        from .storage import Conflict
+        raise Conflict("Bản đang sửa đã thay đổi trước khi tạo tư liệu.")
     mode = req["media"]
     provider = req["provider"]
     current = dependencies(c)
@@ -918,6 +978,7 @@ def _generate_assets(job, req, worker, made, changed_paths):
             content.assets.append(a)
             if not isolated:
                 from .lifecycle import attach_target
+                a.parameters["lifecycle_status"] = "approved"
                 attach_target(content, a, target)
 
         if (
@@ -960,6 +1021,12 @@ def _generate_assets(job, req, worker, made, changed_paths):
         cache.parent.mkdir(parents=True, exist_ok=True)
         try:
             voice = c.voices.get(l.speaker, Voice()) if l else None
+            if l and not voice.vieneu_voice:
+                preset = req.get("voice_preset")
+                if not preset and req.get("line_recording"):
+                    preset = default_voice_preset(worker)
+                if preset:
+                    voice = voice.model_copy(update={"vieneu_voice": preset})
             if l:
                 prompt = f"Speak in {p.language}. Delivery: {voice.style}. Emotion: {l.emotion}. Read this text exactly:\n{l.text}"
                 category = l.kind
@@ -1023,9 +1090,9 @@ def _generate_assets(job, req, worker, made, changed_paths):
                         ),
                         *(
                             [
-                                worker.info.get("backbone"),
-                                worker.info.get("codec"),
-                                worker.info.get("version"),
+                                (worker.info or {}).get("backbone"),
+                                (worker.info or {}).get("codec"),
+                                (worker.info or {}).get("version"),
                             ]
                             if worker
                             else []
@@ -1086,7 +1153,7 @@ def _generate_assets(job, req, worker, made, changed_paths):
                     )
                     a.parameters["supersedes"] = old.id if old else ""
                     a.parameters.pop("candidate_target", None)
-                    w.mutate(attach, changed_paths=changed_paths)
+                    _, _, revision = w.mutate(attach, expected=req.get("expected_revision"), changed_paths=changed_paths)
                     changed_paths.add(a.path)
                     if available(a):
                         assets.append(a)
@@ -1160,39 +1227,46 @@ def _generate_assets(job, req, worker, made, changed_paths):
             if not l:
                 metadata.update(style_id=c.metadata.style_id, style_negative_version=STYLE_NEGATIVE_VERSION,
                                 reference_provenance=provenance, dispatch_prompt=dispatch_prompt)
-            a = register(
-                w,
-                cache,
-                category,
-                title,
-                provider,
-                chapter_id=cid,
-                segment_id=s.id,
-                line_id=l.id if l else "",
-                deps=deps,
-                project_title=p.title,
-                char_slug=profile.name if profile and category == "characters" else "",
-                scene_slug=s.id if category == "illustrations" and shot else "",
-                parameters={
-                    "model": req.get("model", ""),
-                    "prompt": prompt,
-                    "version": 1,
-                    **metadata,
-                    **({"alignment": alignment, "speech_key": signature} if l else {}),
-                    "references": references,
-                    "supersedes": old.id if old else "",
-                    "shot_id": shot.id if shot else "",
-                    "profile_id": profile.id if profile else "",
-                },
-            )
+            with w.mutex, w.lock():
+                job.check()
+                if req.get("expected_revision") is not None and revision != w.load_unlocked()[2]:
+                    from .storage import Conflict
+                    raise Conflict("Bản đang sửa đã thay đổi trong khi tạo tư liệu.")
+                a = register(
+                    w,
+                    cache,
+                    category,
+                    title,
+                    provider,
+                    chapter_id=cid,
+                    segment_id=s.id,
+                    line_id=l.id if l else "",
+                    deps=deps,
+                    project_title=p.title,
+                    char_slug=profile.name if profile and category == "characters" else "",
+                    scene_slug=s.id if category == "illustrations" and shot else "",
+                    parameters={
+                        "model": req.get("model", ""),
+                        "prompt": prompt,
+                        "version": 1,
+                        **metadata,
+                        **({"alignment": alignment, "speech_key": signature} if l else {}),
+                        "references": references,
+                        "supersedes": old.id if old else "",
+                        **({"guided_run_id":req["guided_run_id"]} if req.get("guided_run_id") else {}),
+                        "shot_id": shot.id if shot else "",
+                        "profile_id": profile.id if profile else "",
+                    },
+                )
 
-            w.mutate(attach, changed_paths=changed_paths)
+                _, _, revision = w.mutate(attach, expected=req.get("expected_revision"), changed_paths=changed_paths)
             changed_paths.add(a.path)
             if available(a):
                 assets.append(a)
             made.append(a.id)
         finally:
             cache.unlink(missing_ok=True)
+    return revision
 
 
 def obsolete(c):

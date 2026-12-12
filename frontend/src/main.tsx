@@ -9,4 +9,5 @@ import '@fontsource/be-vietnam-pro/latin-700.css'
 import '@fontsource/be-vietnam-pro/vietnamese-700.css'
 import App from './App'
 import './style.css'
+import './creator/creator.css'
 createRoot(document.getElementById('root')!).render(<App />)

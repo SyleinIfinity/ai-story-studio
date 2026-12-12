@@ -11,7 +11,7 @@ import {
   MessageSquareText,
 } from 'lucide-react'
 import { useDesk } from './context'
-import { api, providers, stamp, type Task } from './types'
+import { api, providers, stamp, type ProposalChanges, type Task } from './types'
 import { Field, Modal } from './ui'
 const actions = {
   story: [
@@ -44,7 +44,10 @@ export function Assistant() {
     [op, O] = useState(''),
     [review, R] = useState(false),
     [proposal, P] = useState<Task | null>(null),
-    [body, B] = useState('')
+    [body, B] = useState(''),
+    [diff, setDiff] = useState<ProposalChanges | null>(null),
+    [diffLoading, setDiffLoading] = useState(false),
+    [undoTaskId, setUndoTaskId] = useState('')
   const config = d.home.settings,
     con = d.home.agents[config.provider],
     role = review ? 'quality' : d.mod
@@ -161,6 +164,12 @@ export function Assistant() {
                       onClick={() => {
                         P(t)
                         B(JSON.stringify(t.result!.proposal, null, 2))
+                        setDiff(null)
+                        setDiffLoading(true)
+                        api<ProposalChanges>('work/task/' + t.id + '/changes')
+                          .then((res) => setDiff(res))
+                          .catch(() => setDiff(null))
+                          .finally(() => setDiffLoading(false))
                       }}
                     >
                       Duyệt đề xuất
@@ -204,15 +213,64 @@ export function Assistant() {
           Gửi yêu cầu
         </button>
       </div>
+      {undoTaskId && (
+        <div className="undo-banner">
+          <span>Đã áp dụng đề xuất của trợ lý.</span>
+          <button
+            onClick={() =>
+              d.run(async () => {
+                const next = await api('work/task/' + undoTaskId + '/undo', {})
+                d.setW(next)
+                setUndoTaskId('')
+                d.notice('Đã hoàn tác đề xuất vừa áp dụng.')
+              })
+            }
+          >
+            <RotateCcw size={14} />
+            Hoàn tác
+          </button>
+        </div>
+      )}
       {proposal && (
-        <Modal title="Duyệt đề xuất của Agent" close={() => P(null)} wide>
-          <small>Chỉnh nội dung trước khi áp dụng vào dự án.</small>
-          <textarea
-            aria-label="Nội dung đề xuất"
-            className="json"
-            value={body}
-            onChange={(e) => B(e.target.value)}
-          />
+        <Modal title="Xem thay đổi trợ lý đề xuất" close={() => P(null)} wide>
+          {diffLoading && <p className="muted">Đang phân tích các thay đổi…</p>}
+          {diff && (
+            <div className="proposal-diff-list">
+              <p className="proposal-summary">{diff.summary}</p>
+              {diff.impact_summary && (
+                <p className="proposal-impact">{diff.impact_summary}</p>
+              )}
+              {diff.changes.map((ch) => (
+                <div className="proposal-diff-card" key={ch.id}>
+                  <div className="proposal-diff-head">
+                    <strong>{ch.title}</strong>
+                    <span className="pill">{ch.domain_label}</span>
+                  </div>
+                  {ch.before && (
+                    <div className="diff-before">
+                      <span>Trước</span>
+                      <p>{ch.before}</p>
+                    </div>
+                  )}
+                  {ch.after && (
+                    <div className="diff-after">
+                      <span>Đề xuất mới</span>
+                      <p>{ch.after}</p>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          <details className="advanced-disclosure">
+            <summary>Chỉnh dữ liệu kỹ thuật (nâng cao)</summary>
+            <textarea
+              aria-label="Nội dung đề xuất"
+              className="json"
+              value={body}
+              onChange={(e) => B(e.target.value)}
+            />
+          </details>
           <footer>
             <button
               onClick={() =>
@@ -236,13 +294,14 @@ export function Assistant() {
                     throw Error('Nội dung JSON không hợp lệ.')
                   }
                   const w = await d.save()
-                  if (w)
-                    d.setW(
-                      await api('work/task/' + proposal.id + '/accept', {
-                        revision: w.revision,
-                        proposal: parsed,
-                      }),
-                    )
+                  if (w) {
+                    const next = await api('work/task/' + proposal.id + '/accept', {
+                      revision: w.revision,
+                      proposal: parsed,
+                    })
+                    d.setW(next)
+                    if (next.undo_available) setUndoTaskId(proposal.id)
+                  }
                   P(null)
                 })
               }

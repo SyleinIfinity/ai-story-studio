@@ -3,6 +3,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import weakref
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +19,7 @@ from filelock import FileLock, Timeout
 from pydantic import Field, ValidationError
 
 from . import compute, captions, flow, agents, freshness, git_service, kdenlive, lifecycle, lipsync, media, naming, story, tasks, timeline
+from . import guide, orchestrator, proposals, ux_errors
 from .models import (
     Category,
     Chapter,
@@ -41,6 +43,7 @@ from .storage import (
     StudioError,
     Workspace,
     atomic,
+    docs,
     encode,
     patch_prefs,
     prefs,
@@ -56,13 +59,24 @@ window_key = secrets.token_urlsafe(32)
 workspace = None
 lease = None
 gate = RLock()
-workspace_requests = asyncio.Lock()
+_loop_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _workspace_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _loop_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _loop_locks[loop] = lock
+    return lock
 grants = {}
 port = 8765
 
 
-def fail(msg, status=400):
-    return JSONResponse({"error": msg}, status_code=status)
+def fail(msg, status=400, code=None):
+    return JSONResponse(ux_errors.translate(msg, code), status_code=status)
 
 
 @app.middleware("http")
@@ -70,6 +84,10 @@ async def boundary(req, call_next):
     host = req.headers.get("host", "")
     if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
         return fail("Địa chỉ máy chủ không hợp lệ.", 403)
+    stream_request = req.method in ("GET", "HEAD") and (
+        req.url.path.startswith(("/api/work/media/", "/api/work/output/file/"))
+        or req.url.path == "/api/recent/thumb"
+    )
     if req.url.path.startswith("/api/"):
         origin = req.headers.get("origin")
         if (origin and origin != "http://" + host) or req.headers.get(
@@ -82,7 +100,7 @@ async def boundary(req, call_next):
             return fail("Hãy mở ứng dụng bằng trình khởi chạy tại máy.", 401)
         if (
             req.url.path != "/api/connect"
-            and not req.url.path.startswith("/api/work/media/")
+            and not stream_request
             and not secrets.compare_digest(
                 req.headers.get("x-studio-window", ""), window_key
             )
@@ -94,7 +112,7 @@ async def boundary(req, call_next):
     async def dispatch():
         if (
             req.url.path.startswith("/api/work/")
-            and not req.url.path.startswith("/api/work/media/")
+            and not stream_request
             and workspace
             and unquote(req.headers.get("x-workspace", "")) != str(workspace.root)
         ):
@@ -106,7 +124,7 @@ async def boundary(req, call_next):
         "/api/open",
         "/api/repair",
     ) or req.url.path.startswith("/api/work/"):
-        async with workspace_requests:
+        async with _workspace_lock():
             res = await dispatch()
     else:
         res = await dispatch()
@@ -123,7 +141,8 @@ async def boundary(req, call_next):
 
 @app.exception_handler(StudioError)
 def known(req, e):
-    return fail(str(e), 409 if isinstance(e, Conflict) else 400)
+    code = "undo_conflict" if isinstance(e, ux_errors.UndoConflict) else "revision_conflict" if isinstance(e, Conflict) else None
+    return fail(str(e), 409 if isinstance(e, Conflict) else 400, code)
 
 
 @app.exception_handler(RequestValidationError)
@@ -182,7 +201,7 @@ def work():
     return workspace
 
 
-def snapshot(w):
+def snapshot(w, guide_cid=None):
     p, c, r = w.load()
     state = w.local("status", {})
     deps = freshness.build_fingerprints(c, root=w.root)
@@ -190,7 +209,7 @@ def snapshot(w):
     asset_states = freshness.evaluate_assets(w, c)
     bundle_st = timeline.output_bundle_status(w, c, asset_states=asset_states)
     active_cid = state.get("chapter_id") if state.get("chapter_id") in c.chapters else p.chapters[0].id
-    return dict(
+    result = dict(
         project=p,
         content=c,
         revision=r,
@@ -211,6 +230,9 @@ def snapshot(w):
             asset_states=asset_states,
         ),
     )
+    if guide_cid:
+        result["guide"] = guide.from_snapshot(w,p,c,r,guide_cid,asset_states,bundle_st)
+    return result
 
 
 def activate(w):
@@ -228,8 +250,9 @@ def activate(w):
             if workspace:
                 _flush_edits(workspace, "workspace switch")
             tasks.history(w, recover=True)
+            orchestrator.recover(w)
             data = snapshot(w)
-            remember(w.root, data["project"])
+            remember(w.root, data["project"], data["content"])
         except BaseException:
             new.release()
             raise
@@ -253,7 +276,7 @@ def home():
     except Waiting as exc:
         whisper_path, whisper_ready, whisper_error = None, False, str(exc)
     return dict(
-        recent=settings.get("recent", []),
+        recent=recent_projects(settings),
         settings={
             k: settings.get(k, v)
             for k, v in {
@@ -415,7 +438,7 @@ def open_project(req: Open):
             {
                 "repair": key,
                 "versions": versions,
-                "error": "Dữ liệu dự án bị lỗi. Chọn phiên bản đã lưu để phục hồi.",
+                **ux_errors.translate("Dữ liệu dự án bị lỗi. Chọn phiên bản đã lưu để phục hồi."),
             },
             status_code=422,
         )
@@ -692,6 +715,69 @@ def import_file(kind: Literal["media", "manuscript"], req: Import):
     return snapshot(w)
 
 
+class ShotImageReplacement(Model):
+    grant: str
+    chapter_id: Id
+    segment_id: Id
+    shot_id: Id
+    expected_revision: str
+
+
+@app.post("/api/work/shot/replace-image")
+def replace_shot_image(req: ShotImageReplacement):
+    w = work()
+    with _git_mutation(w):
+        paths = set()
+        created_paths = set()
+        previous_docs = {}
+
+        def replace(p, c):
+            target = req.model_dump(include={"chapter_id", "segment_id", "shot_id"})
+            old_id = media.target_asset_id(c, target, "illustrations")
+            file = granted(req.grant, "media")
+            if media.probe(file)[0] != "image":
+                raise StudioError("Hãy chọn một tệp hình ảnh cho khung hình.")
+            import hashlib
+            file_sha = hashlib.sha256(file.read_bytes()).hexdigest()
+            if any(
+                (a.parameters.get("placeholder") or a.source == "local_scene_art")
+                and (
+                    a.parameters.get("sha256") == file_sha
+                    or (w.asset_path(a).is_file() and hashlib.sha256(w.asset_path(a).read_bytes()).hexdigest() == file_sha)
+                )
+                for a in c.assets
+            ):
+                raise StudioError("Ảnh vừa chọn trùng với hình tạm cục bộ. Hãy chọn ảnh minh họa hoàn thiện.")
+            previous_docs.update(docs(p, c))
+            dep = f"shot:{req.chapter_id}:{req.shot_id}"
+            asset = media.register(
+                w, file, "illustrations", file.stem, "import", existing=c.assets, created_paths=created_paths,
+                project_title=p.title, scene_slug=req.segment_id,
+                chapter_id=req.chapter_id, segment_id=req.segment_id,
+                parameters={"shot_id": req.shot_id, "supersedes": old_id,
+                            "lifecycle_status": "approved", "original_name": file.name},
+                deps={dep: media.dependencies(c)[dep]},
+            )
+            paths.add(asset.path)
+            c.assets.append(asset)
+            lifecycle.attach_target(c, asset, {**target, "replaces_asset_id": old_id})
+            shot = next(sh for sh in c.chapters[req.chapter_id].storyboard if sh.id == req.shot_id)
+            if shot.method == "video":
+                shot.method = "static"
+
+        try:
+            w.mutate(replace, req.expected_revision, changed_paths=paths)
+            w.checkpoint("visual", "thay hình cho khung hình đã chọn", paths=sorted(paths))
+        except Exception:
+            if previous_docs:
+                w.commit(previous_docs, snapshot=False)
+            for path in created_paths:
+                path.unlink(missing_ok=True)
+            raise
+        data = snapshot_guide(w, req.chapter_id)
+        return {"workspace": data, "guide": data["guide"]}
+
+
 class PromoteCandidate(Model):
     supersedes: Id | None = None
     remove_superseded: bool = False
@@ -856,7 +942,7 @@ class TaskRequest(Model):
     instruction: str = Field("", max_length=10000)
     selection: str = Field("", max_length=12000)
     shot_filter: Literal["needed", "missing", "outdated"] = "needed"
-    media: Literal["image", "tts"] = "tts"
+    media: Literal["image", "tts", "speech"] = "tts"
     category: Category = "illustrations"
     profile_id: str = ""
     reference_ids: list[Id] = []
@@ -866,10 +952,13 @@ class TaskRequest(Model):
     retry_of: str = ""
     approved: bool = False
     force: bool = False
+    expected_revision: str | None = None
     candidate_only: bool = False
     auto_promote: bool = False
     preview: bool = False
     mix: bool = False
+    artistic_approved: bool = False
+    release_approved: bool = False
     auto_branch: bool | None = None
     force_replace_external: bool = False
 
@@ -909,6 +998,15 @@ def task(req: TaskRequest):
             raise StudioError("Đã thử lại ba lần. Hãy kiểm tra cấu hình.")
         req.retry_of = root
     params = req.model_dump()
+    if req.media == "speech":
+        if req.kind != "media" or not req.line_id or not req.segment_id or req.chapter_ids:
+            raise StudioError("Hãy chọn đúng một câu thoại trong cảnh để thu giọng.")
+        params["media"] = "tts"
+        params["line_recording"] = True
+        # A rerecord is deliberate, even when the active take is fresh.
+        params["force"] = True
+        params["candidate_only"] = not req.auto_promote
+        params["auto_promote"] = False  # Never displace a newly occupied slot.
     fn = {
         "align": captions.align,
         "agent": agents.execute,
@@ -934,7 +1032,7 @@ def task(req: TaskRequest):
             )
         if auto_branch and git_service.is_repo(w.root):
             kind = req.role if req.kind == "agent" else "video"
-            if req.kind in ("align", "voice-preview") or (req.kind == "media" and req.media == "tts"):
+            if req.kind in ("align", "voice-preview") or (req.kind == "media" and params["media"] == "tts"):
                 kind = "audio"
             if kind in ("visual", "quality"):
                 kind = "video"
@@ -997,52 +1095,20 @@ class Accept(Model):
 @app.post("/api/work/task/{tid}/accept")
 def accept(tid: Id, req: Accept):
     w = work()
-    task_path = w.path(f".studio/tasks/{tid}.json")
-    row = read_json(task_path)
-    result = row.get("result")
-    if row.get("review"):
-        raise Conflict("Đề xuất đã được xử lý.")
-    if not result or "proposal" not in result:
-        raise StudioError("Chưa có đề xuất để áp dụng.")
-    if result["revision"] != req.revision:
-        raise Conflict("Dự án đã thay đổi từ khi tạo đề xuất. Hãy tạo lại đề xuất.")
-    cid = result["chapter_id"]
-    value = req.proposal.model_copy(deep=True)
+    proposals.accept(w, tid, req.revision, req.proposal)
+    return {**snapshot(w), "undo_available": True}
 
-    def apply(p, c):
-        selected = result.get("selection")
-        if selected and value.manuscript is not None:
-            old = c.chapters[cid].manuscript
-            if old.count(selected) != 1:
-                raise Conflict(
-                    "Đoạn được chọn không còn duy nhất. Hãy sửa trực tiếp trong bản thảo."
-                )
-            value.manuscript = old.replace(selected, value.manuscript, 1)
-        target = row["params"].get("segment_id")
-        if target and value.segments is not None:
-            if len(value.segments) != 1:
-                raise StudioError("Chỉ có thể thay một phân đoạn đã chọn.")
-            existing = c.chapters[cid].segments
-            index = next((i for i, s in enumerate(existing) if s.id == target), None)
-            if index is None:
-                raise StudioError("Phân đoạn được chọn đã thay đổi.")
-            value.segments[0].id = target
-            existing[index] = value.segments[0]
-            value.segments = None
-        if target and value.storyboard is not None:
-            if any(s.segment_id != target for s in value.storyboard):
-                raise StudioError("Cảnh quay tham chiếu sai phân đoạn.")
-            value.storyboard = [
-                s for s in c.chapters[cid].storyboard if s.segment_id != target
-            ] + value.storyboard
-        story.accept(p, c, cid, value)
 
-    w.mutate(apply, req.revision)
-    row["review"] = "accepted"
-    atomic(task_path, encode(row))
-    role_cat = row["params"].get("role", "story")
-    w.checkpoint(role_cat, f"ap dung de xuat {role_cat}")
-    return snapshot(w)
+@app.get("/api/work/task/{tid}/changes")
+def proposal_changes(tid: Id):
+    return proposals.preview(work(), tid)
+
+
+@app.post("/api/work/task/{tid}/undo")
+def proposal_undo(tid: Id):
+    w = work()
+    proposals.undo(w, tid)
+    return {**snapshot(w), "undo_available": False}
 
 
 @app.post("/api/work/task/{tid}/reject")
@@ -1058,9 +1124,18 @@ def reject(tid: Id):
     return {"ok": True}
 
 
+class RevealPath(Model):
+    path: str = ""
+
+
 @app.post("/api/work/reveal")
-def reveal():
-    path = str(work().root)
+def reveal(req: RevealPath = RevealPath()):
+    root = work().root
+    selected = safe(root, req.path) if req.path else root
+    directory = selected if selected.is_dir() else selected.parent
+    if not directory.is_dir():
+        raise StudioError("Không tìm thấy thư mục phim.")
+    path = str(directory)
     if os.name == "nt":
         os.startfile(path)
     else:
@@ -1158,7 +1233,19 @@ def repair(req: Repair):
 
 @app.get("/api/work/versions")
 def versions():
-    return work().versions()
+    w = work()
+    labels = {"story":"Kịch bản", "visual":"Hình ảnh", "animation":"Chuyển động",
+              "audio":"Âm thanh", "editing":"Bản dựng", "release":"Phim đã xuất",
+              "restore":"Đã khôi phục bản lưu", "qa":"Kiểm tra chất lượng", "subtitles":"Phụ đề"}
+    entries = []
+    for i, row in enumerate(git_service.history(w.root)):
+        label = labels.get(row["subject"].partition(":")[0], "Bản lưu dự án")
+        files = [f["path"] for f in row["files"]]
+        entries.append(dict(id=row["commit"], label=label, detail=f"Đã lưu {row['files_count']} tệp.",
+                            time=row["time"], created_at=row["time"], files=files, is_current=i == 0,
+                            has_export=git_service.version_has_export(w.root,row["commit"])))
+    return entries + [{**v, "label":"Bản lưu tự động", "detail":"Nội dung trước lần sửa.",
+                        "created_at":v["time"],"has_export":False,"is_current":False} for v in w.versions()]
 
 
 def _has_active_jobs(w):
@@ -1361,6 +1448,11 @@ def work_qa_approve(req: QaApprovalReq):
         if req.chapter_id not in c.chapters:
             raise StudioError("Không tìm thấy chương.")
         bundle = timeline.output_bundle_status(w, c)
+        if req.gate_id == "final_release" and (
+            bundle.get("draft_placeholders")
+            or media.assigned_placeholders(c, bundle.get("chapter_ids") or [req.chapter_id])
+        ):
+            raise StudioError("Bản nháp có hình tạm. Hãy thay hình tạm và xuất lại phim trước khi duyệt.")
         if req.scope == "bundle":
             bundle_cids = bundle.get("chapter_ids") or ([bundle["chapter_id"]] if bundle.get("chapter_id") else [])
             if (
@@ -1403,6 +1495,12 @@ def restore(vid: Id, req: Restore):
     w = work()
     sub = w.path(f".studio/versions/{vid}")
     if not sub.is_dir():
+        if len(vid) == 40 and all(ch in "0123456789abcdef" for ch in vid):
+            with _git_mutation(w):
+                if w.load_unlocked()[2] != req.revision:
+                    raise Conflict("Dự án đã thay đổi. Hãy tải lại.")
+                git_service.restore_revision(w.root, vid)
+            return snapshot(w)
         raise StudioError("Không tìm thấy phiên bản.")
     with _git_mutation(w, allow_uninitialized=True):
         p, c, r = w.load_unlocked()
@@ -1452,6 +1550,265 @@ def lipsync_analyze(req: LipsyncAnalyze):
         character_id=target,
     )
     return {"animated": True, "guard_reason": reason, **data}
+
+
+
+def recent_projects(settings):
+    return [{**row, "recent_summary": guide.recent_summary(row, i)}
+            for i, row in enumerate(settings.get("recent", []))]
+
+
+@app.get("/api/status")
+def status():
+    return {"recent": recent_projects(prefs())}
+
+
+@app.get("/api/recent/thumb")
+def recent_thumb(index: int):
+    recent = prefs().get("recent", [])
+    if index < 0 or index >= len(recent):
+        return fail("Không tìm thấy hình đại diện.", 404)
+    row = recent[index]
+    root = Path(row["path"])
+    try:
+        doc = read_json(safe(root, "project.json"))
+        if doc["id"] == row["id"]:
+            candidates = []
+            rel = doc.get("cover_path", row.get("cover_path", ""))
+            if rel and (rel.startswith("visual/") or rel.startswith("assets/")):
+                candidates.append(safe(root, rel))
+            for folder in ("visual/thumbnails", "visual/scenes/s01", "visual/scenes", "assets/illustrations"):
+                d = root / folder
+                if d.is_dir():
+                    for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+                        found = sorted(d.glob(ext))
+                        if found:
+                            candidates.append(found[0])
+                            break
+                    if candidates:
+                        break
+            for path in candidates:
+                resolved = safe(root, str(path.relative_to(root)))
+                if (
+                    resolved.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+                    and resolved.is_file()
+                ):
+                    return FileResponse(resolved)
+    except (OSError, ValueError, StudioError):
+        pass
+    return fail("Không tìm thấy hình đại diện.", 404)
+
+
+@app.get("/api/work/guide/{cid}")
+def chapter_guide(cid: Id):
+    return guide.project(work(), cid)
+
+
+@app.get("/api/work/output/file/{filename:path}")
+def output_file(filename: str):
+    w = work()
+    if (
+        not filename
+        or ".." in filename
+        or "/" in filename
+        or chr(92) in filename
+        or chr(0) in filename
+    ):
+        return fail("Đường dẫn không hợp lệ.", 400)
+    path = w.path("output/" + filename)
+    if path.suffix.lower() not in (".mp4", ".wav", ".srt"):
+        manifest = w.path("output/bundle-manifest.json")
+        data = read_json(manifest) if manifest.is_file() else {}
+        allowed = {
+            r.get("path")
+            for section in ("deliverables", "sidecars")
+            for r in data.get(section, {}).values()
+        }
+        if "output/" + filename not in allowed:
+            return fail("Đường dẫn chưa được xuất.", 404)
+    if not path.is_file():
+        return fail("Không tìm thấy tệp đầu ra.", 404)
+    return FileResponse(path)
+
+
+class LineUpdate(Model):
+    chapter_id: Id
+    segment_id: Id
+    line_id: Id
+    text: str | None = Field(None, min_length=1)
+    speaker: str | None = Field(None, min_length=1)
+    emotion: str | None = None
+    pause_after_ms: int | None = Field(None, ge=0, le=60000)
+    speed: float | None = Field(None, ge=0.5, le=2)
+    expected_revision: str | None = None
+
+
+def snapshot_guide(w, cid):
+    with w.mutex, w.lock():
+        return snapshot(w, guide_cid=cid)
+
+
+@app.post("/api/work/line/update")
+def update_line(req: LineUpdate):
+    w = work()
+    git_service.preflight(w.root, allow_uninitialized=True)
+
+    def apply(p, c):
+        chapter = c.chapters.get(req.chapter_id)
+        segment = (
+            next((s for s in chapter.segments if s.id == req.segment_id), None)
+            if chapter
+            else None
+        )
+        line = (
+            next((l for l in segment.lines if l.id == req.line_id), None)
+            if segment
+            else None
+        )
+        if line is None:
+            raise StudioError("Không tìm thấy câu thoại trong cảnh này.")
+        # Imported and legacy first takes may lack a dependency receipt. Bind only
+        # this take to the original spoken line so the first inline edit is visible.
+        if any(
+            getattr(req, key) not in (None, getattr(line, key))
+            for key in ("text", "speaker", "emotion")
+        ):
+            take = media.selected_speech(c).get((req.chapter_id, line.id))
+            dep = f"line:{req.chapter_id}:{line.id}"
+            if take and dep not in take.deps:
+                take.deps[dep] = media.dependencies(c)[dep]
+        if line.direction and req.text is not None and req.text != line.text:
+            line.direction.phrases = []
+        if line.direction and req.emotion is not None:
+            line.direction.emotion = req.emotion
+        for key in ("text", "speaker", "emotion", "pause_after_ms", "speed"):
+            value = getattr(req, key)
+            if value is not None:
+                if key in ("text", "speaker") and not value.strip():
+                    raise StudioError("Câu thoại và người nói cần có nội dung.")
+                setattr(line, "pause_ms" if key == "pause_after_ms" else key, value)
+
+    w.mutate(apply, req.expected_revision, manual_edit=True)
+    return snapshot_guide(w, req.chapter_id)
+
+
+class QuickDraft(Model):
+    grant: str | None = None
+    title: str | None = Field(None, min_length=1, max_length=200)
+    kind: Literal["OneShot", "Series"] = "OneShot"
+    subfolder: bool = False
+    chapter_id: Id | None = None
+    idea: str | None = None
+    manuscript: str | None = None
+    text: str | None = None
+    expected_revision: str | None = None
+
+
+@app.post("/api/work/project/quick-draft")
+def quick_draft(req: QuickDraft):
+    text = req.manuscript or req.text or req.idea
+    if req.grant:
+        if req.chapter_id or req.expected_revision:
+            raise StudioError("Phim mới chưa có chương hoặc bản sửa để đối chiếu.")
+        if not text or not text.strip():
+            raise StudioError("Hãy viết hoặc nhập bản thảo trước.")
+        title = (req.title or " ".join(text.split()[:9])[:200]).strip()
+        create_title = title
+        if req.subfolder:
+            # Ensure subfolder creation uses a filesystem-safe, collision-free name
+            dest = granted(req.grant, "folder")
+            clean = "".join(" " if ch in '/\\:*?"<>|' else ch for ch in title).strip(" .") or "Phim mới"
+            candidate = clean
+            suffix = 2
+            while (dest / candidate).exists():
+                candidate = f"{clean} {suffix}"
+                suffix += 1
+            create_title = candidate
+        create(
+            Create(
+                grant=req.grant,
+                title=create_title,
+                kind=req.kind,
+                subfolder=req.subfolder,
+                metadata=Metadata(idea=text),
+            )
+        )
+        if req.subfolder and create_title != title:
+            w_created = work()
+            w_created.mutate(lambda p, _c: setattr(p, "title", title), manual_edit=True)
+    w = work()
+    with _git_mutation(w, allow_uninitialized=True):
+        cid = req.chapter_id or w.load()[0].chapters[0].id
+        paths = set()
+        w.mutate(
+            lambda p, c: story.quick_draft(p, c, cid, text),
+            req.expected_revision,
+            changed_paths=paths,
+        )
+        if paths:
+            w.checkpoint("story", "chia kịch bản thành cảnh", paths=sorted(paths))
+    return snapshot_guide(w, cid)
+
+
+class GuidedRun(Model):
+    chapter_id: Id
+    kind: Literal["quick_create", "update_changed"]
+    expected_revision: str | None = None
+    idempotency_key: str | None = Field(None, min_length=1, max_length=180)
+    include_visuals: bool = True
+    visual_mode: Literal["auto", "local_cards", "existing_only"] = "auto"
+    voice_preset: str | None = Field(None, max_length=120)
+
+
+@app.post("/api/work/runs")
+def start_run(req: GuidedRun):
+    return orchestrator.start(work(), req.model_dump())
+
+
+@app.get("/api/work/runs")
+def runs():
+    return orchestrator.history(work())
+
+
+@app.get("/api/work/runs/{run_id}")
+def run_status(run_id: Id):
+    return orchestrator.get(work(), run_id)
+
+
+@app.post("/api/work/runs/{run_id}/cancel")
+def cancel_run(run_id: Id):
+    return orchestrator.cancel(work(), run_id)
+
+
+@app.post("/api/work/runs/{run_id}/resume")
+def resume_run(run_id: Id):
+    return orchestrator.start(work(), {}, resume_id=run_id)
+
+
+class VersionRestore(Model):
+    id: Id
+    chapter_id: Id | None = None
+    expected_revision: str | None = None
+
+
+@app.post("/api/work/versions/restore")
+def restore_version(req: VersionRestore):
+    w = work()
+    with _git_mutation(w):
+        p, c, revision = w.load_unlocked()
+        if req.expected_revision is not None and req.expected_revision != revision:
+            raise Conflict("Dự án đã thay đổi.")
+        if w.path(f".studio/versions/{req.id}/version-info.json").is_file():
+            w.checkpoint("checkpoint", "lưu trước khi khôi phục")
+            w.restore(req.id)
+            w.checkpoint("restore", "khôi phục bản lưu")
+        else:
+            git_service.restore_revision(w.root, req.id)
+        p, c, _ = w.load_unlocked()
+        cid = req.chapter_id if req.chapter_id in c.chapters else p.chapters[0].id
+        data = snapshot(w, guide_cid=cid)
+        chapter_state = data.pop("guide")
+        return {"workspace": data, "guide": chapter_state}
 
 
 import sys

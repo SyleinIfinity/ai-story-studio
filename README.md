@@ -1,12 +1,15 @@
 # AI Story Studio
 
-A Vietnamese, local-first desktop workspace for writing stories, directing audio and rendering illustrated videos. The three studios share one portable project directory. Manuscripts, production scripts, original media, editable timelines and renders remain accessible after you close the app.
+A Vietnamese, local-first desktop studio for turning written stories into voiced, illustrated, subtitled, and editable movies — without export paywalls or cloud billing.
 
-## Implementation status
+## Creator Mode (`Xưởng phim`) & Expert Mode (`Công cụ nâng cao`)
 
-The three studios support a complete local workflow from a Vietnamese manuscript to an editable project and a rendered MP4. Codex and Antigravity (`agy`) have completed live text and session checks. Both CLIs have produced reference-guided artwork through the application. Flow uses a manual generation and import workflow with project credit limits. Paid API generation is blocked.
+AI Story Studio now opens by default in **Creator Mode (`Xưởng phim`)**, designed for non-technical storytellers:
+- **Home (`Phim của tôi`):** Start directly from a Vietnamese idea or short story, or open recent projects as visual film cards with honest export duration, draft-change status (`Có sửa mới`), and 1-click playback (`Xem phim`).
+- **Unified Movie Workspace:** Film-strip scene outline on the left, manifest-backed Theater player in the center (clearly distinguishing `Bản phim đã xuất` from `Khung hình cảnh`), inline line editing with active-take playback, contextual voice/shot inspector, human-readable AI proposal diff cards with 1-click Undo, friendly dated save-point history (`Bản lưu`), and one guide-driven primary action (`Hoàn thiện tự động` / `Cập nhật phần đã sửa`).
+- **Progressive Disclosure (`Công cụ nâng cao`):** One click switches cleanly to the full Expert Studio (Story, Audio, Video tabs, multitrack Timeline, facial rig controls, Google Flow queue, local Git tools, Kdenlive/OTIO export, and hardware diagnostics) while preserving active chapter and scene selection.
 
-For code reviews, start with the verified provider capabilities, test coverage, known limitations and next priorities in [PROJECT_STATUS.md](PROJECT_STATUS.md).
+See [PRODUCT.md](PRODUCT.md), [DESIGN.md](DESIGN.md), and [PROJECT_STATUS.md](PROJECT_STATUS.md) for product truth, visual system tokens, verified provider capabilities, test coverage, and known limitations.
 
 ## Install and launch
 

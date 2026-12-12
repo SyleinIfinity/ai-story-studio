@@ -314,8 +314,8 @@ def export_project(
     total_frames = max(1, _ms_to_frames(total_ms, fps))
     last_frame = total_frames - 1
 
-    from .media import available
-    assets_by_id = {a.id: a for a in c.assets if available(a)}
+    from .media import usable_in_draft
+    assets_by_id = {a.id: a for a in c.assets if usable_in_draft(a)}
     chapter_ids = req.get("chapter_ids") or [req["chapter_id"]]
     shots_by_id = {}
     segments_by_id = {}

@@ -24,6 +24,26 @@ def normalized(word):
     return unicodedata.normalize("NFC", word).casefold()
 
 
+_COMPOUNDS = {
+    "học trò", "then cửa", "bà lão", "cánh cửa", "đèn dầu", "chuyến đò",
+    "trường thi", "bàn tay", "cô ấy", "chúng tao", "mắt gỗ", "vết sém",
+    "bát nước", "ngòi bút", "tờ giấy", "gói cơm", "ngón tay", "thành giường",
+}
+
+
+def _caption_atoms(tokens):
+    """Yield each indivisible phrase and its original first-word index for timing."""
+    i = 0
+    while i < len(tokens):
+        start = i
+        if i + 1 < len(tokens):
+            pair = normalized(f"{tokens[i]} {tokens[i + 1]}")
+            if re.sub(r"^\W+|\W+$", "", pair) in _COMPOUNDS:
+                i += 1
+        yield start, " ".join(tokens[start:i + 1])
+        i += 1
+
+
 def match_script(text, recognized):
     script = words(text)
     source = [normalized(m.group()) for m in script]
@@ -67,7 +87,9 @@ def balance_two_lines(phrase: str, max_line: int = 42) -> str:
         return flat
     best = None
     best_score = 1e9
-    for cut in range(1, len(toks)):
+    for cut, _ in _caption_atoms(toks):
+        if cut == 0:
+            continue
         l1 = " ".join(toks[:cut])
         l2 = " ".join(toks[cut:])
         if len(l1) > max_line or len(l2) > max_line:
@@ -81,7 +103,17 @@ def balance_two_lines(phrase: str, max_line: int = 42) -> str:
         if score < best_score:
             best_score = score
             best = f"{l1}\n{l2}"
-    return best if best is not None else phrase
+    if best is not None:
+        return best
+    # Neither line fits. Keep the supplied layout outside protected phrases.
+    spans = list(re.finditer(r"\S+", phrase))
+    pieces = []
+    last = 0
+    for first, atom in _caption_atoms(toks):
+        if " " in atom:
+            pieces.extend((phrase[last:spans[first].start()], atom))
+            last = spans[first + 1].end()
+    return "".join(pieces) + phrase[last:]
 
 
 def audit_cues(clips, target_cps: float = 17.0, max_cps: float = 20.0) -> dict:
@@ -129,8 +161,9 @@ def cues(text, alignment, clip, duration, pause_ms=0):
     groups = []
     lines = []
     first = 0
-    for i, m in enumerate(tokens):
-        word = m.group()
+    for i, word in _caption_atoms([m.group() for m in tokens]):
+        if not lines:
+            first = i
         if lines and len(lines[-1]) + len(word) + 1 <= 42:
             lines[-1] += " " + word
         elif len(lines) < 2:
@@ -142,7 +175,7 @@ def cues(text, alignment, clip, duration, pause_ms=0):
             word.endswith(",") and len(" ".join(lines)) >= 30
         ):
             groups.append((first, "\n".join(lines)))
-            first, lines = i + 1, []
+            lines = []
     if lines:
         groups.append((first, "\n".join(lines)))
     marks = []
@@ -215,6 +248,9 @@ def align(job, req):
 
     w = job.w
     p, c, rev = w.load()
+    if req.get("expected_revision") not in (None, rev):
+        from .storage import Conflict
+        raise Conflict("Bản đang sửa đã thay đổi trước khi căn phụ đề.")
     model = whisper_model()
     if not model:
         raise Waiting("Chờ cấu hình Faster-Whisper và thư mục mô hình cục bộ.")
@@ -253,6 +289,7 @@ def align(job, req):
             return {
                 "asset_id": asset.id,
                 "cached": True,
+                "revision": rev,
                 "compute": device + "/" + precision,
             }
         if device == "cuda":
@@ -303,8 +340,8 @@ def align(job, req):
             alignment
         )
 
-    w.mutate(attach, rev)
-    return {"asset_id": asset.id, "cached": False, "compute": alignment["compute"]}
+    _, _, rev = w.mutate(attach, rev)
+    return {"revision": rev, "asset_id": asset.id, "cached": False, "compute": alignment["compute"]}
 
 
 def decode_speech(path):

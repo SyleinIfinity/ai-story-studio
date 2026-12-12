@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -98,8 +99,10 @@ def patch_prefs(**changes):
         atomic(DATA / "settings.json", encode(data))
 
 
-def remember(root, p):
+def remember(root, p, content=None):
     row = dict(path=str(root), id=p.id, title=p.title, kind=p.kind, opened=now())
+    if content is not None:
+        row["scene_count"], row["cover_path"] = card_metadata(content)
     patch_prefs(
         recent=(
             [row] + [r for r in prefs().get("recent", []) if r["path"] != str(root)]
@@ -137,7 +140,19 @@ shared = {
 }
 
 
+def card_metadata(c):
+    from .media import usable_in_draft
+
+    count = sum(len(ch.segments) for ch in c.chapters.values())
+    assigned = {sh.asset_id for ch in c.chapters.values() for sh in ch.storyboard}
+    cover = next((a.path for a in c.assets if a.kind == "image" and usable_in_draft(a)
+                         and (a.id in assigned or a.category == "thumbnails")
+                         and a.path.startswith("visual/")), "")
+    return count, cover
+
+
 def docs(p, c):
+    p.scene_count, p.cover_path = card_metadata(c)
     d = c.model_dump()
     files = {
         "project.json": encode(p),
@@ -233,7 +248,8 @@ class Workspace:
             for ref in proj.chapters:
                 allowed.update(chapter_paths(proj, ref.id).values())
             for rel in entry["files"]:
-                if rel not in allowed:
+                proposal_record = re.fullmatch(r"\.studio/(?:tasks|receipts)/[a-zA-Z0-9_-]{1,80}\.json", rel)
+                if rel not in allowed and not proposal_record:
                     raise StudioError("Nhật ký phục hồi không hợp lệ.")
                 atomic(self.path(rel), safe(stage, rel).read_bytes())
             journal.unlink()
@@ -360,7 +376,7 @@ class Workspace:
             saved = self.commit(docs(p, c), manual_edit=manual_edit)
             if changed_paths is not None:
                 changed_paths.update(saved)
-        return self.load()
+            return self.load_unlocked()
 
     def asset_path(self, a):
         path = self.path(a.path)

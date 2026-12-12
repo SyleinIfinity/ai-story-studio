@@ -23,6 +23,7 @@ import {
 } from 'lucide-react'
 import {
   api,
+  friendlyError,
   names,
   setPath,
   stamp,
@@ -38,6 +39,8 @@ import { Assistant, Jobs } from './Assistant'
 import { HistoryPanel } from './HistoryPanel'
 import { SettingsPanel } from './Settings'
 import { Context, type Desk } from './context'
+import { CreatorHome } from './creator/CreatorHome'
+import { MovieWorkspace } from './creator/MovieWorkspace'
 
 export default function App() {
   const [home, H] = useState<Home | null>(null),
@@ -65,6 +68,24 @@ export default function App() {
   const [panelWidth, panelSize] = useState(
     () => Number(localStorage.getItem('assistantWidth')) || 260,
   )
+  const [uiMode, setUiMode] = useState<'creator' | 'expert'>(() => {
+    const q = new URLSearchParams(location.search).get('mode')
+    if (q === 'expert' || q === 'creator') {
+      localStorage.setItem('studioUiMode', q)
+      return q
+    }
+    return localStorage.getItem('studioUiMode') === 'expert' ? 'expert' : 'creator'
+  })
+  const [autoplayExport, setAutoplayExport] = useState(false)
+  const switchMode = (nextMode: 'creator' | 'expert', preferredStudio?: Studio) => {
+    setUiMode(nextMode)
+    localStorage.setItem('studioUiMode', nextMode)
+    if (preferredStudio) M(preferredStudio)
+  }
+  useEffect(() => {
+    document.body.classList.toggle('cr-mode-active', uiMode === 'creator')
+    return () => document.body.classList.remove('cr-mode-active')
+  }, [uiMode])
   const resizePanel = (px: number) => {
     const size = Math.max(200, Math.min(470, Math.round(px)))
     panelSize(size)
@@ -107,13 +128,28 @@ export default function App() {
   const run = (fn: () => Promise<unknown>) => {
     B((n) => n + 1)
     void fn()
-      .catch((e) =>
-        notify(
-          e instanceof Error ? e.message : 'Thao tác chưa hoàn tất.',
-          true,
-        ),
-      )
+      .catch((e) => notify(friendlyError(e).message, true))
       .finally(() => B((n) => n - 1))
+  }
+  const quickStartMovie = async (
+    title: string,
+    idea: string,
+    kind: 'OneShot' | 'Series',
+  ) => {
+    const picked = await api<{ grant?: string; path?: string }>('pick', {
+      kind: 'folder',
+    })
+    if (!picked.grant) return
+    const next = await api<Workspace>('work/project/quick-draft', {
+      grant: picked.grant,
+      title: title || undefined,
+      idea,
+      kind,
+      subfolder: true,
+    })
+    enter(next, 'story')
+    await refresh()
+    notify('Đã tạo phim mới và chia cảnh sẵn sàng.')
   }
   useEffect(() => {
     let closed = false
@@ -123,7 +159,7 @@ export default function App() {
       if (key) {
         const auth = await api('connect', { key })
         sessionStorage.setItem('studioWindow', auth.window_key)
-        history.replaceState(null, '', location.pathname)
+        history.replaceState(null, '', location.pathname + location.search)
       }
       const h = await api<Home>('home')
       if (!closed) {
@@ -360,10 +396,11 @@ export default function App() {
   }
   const task = async (data: Record<string, unknown>) => {
     await save()
-    await api('work/task', { chapter_id: cid, ...data })
+    const started = await api<{ id: string }>('work/task', { chapter_id: cid, ...data })
     live.current = true
     T(await api('work/tasks'))
     notify('Đã bắt đầu tác vụ.')
+    return started
   }
   const importFile = async (
     kind: 'media' | 'manuscript',
@@ -507,307 +544,8 @@ export default function App() {
     Agent: [['Kết nối AI Agent', () => D('agents')]],
     'Cài đặt': [['Cài đặt ứng dụng', () => D('settings')]],
   }
-  return (
-    <div
-      className={
-        'app ' + (!sidebar ? 'collapsed ' : '') + (w ? 'project-mode' : '')
-      }
-    >
-      <aside className="sidebar">
-        <div className="brand">
-          <img src="/studio.svg" alt="" />
-          <strong>
-            AI Story <b>Studio</b>
-          </strong>
-        </div>
-        <div className="side-nav">
-          <div className="nav-label">Không gian làm việc</div>
-          {nav(
-            <LayoutDashboard />,
-            w ? 'Dự án hiện tại' : 'Tổng quan',
-            () =>
-              w
-                ? M('story')
-                : document
-                    .querySelector('.main-scroll')
-                    ?.scrollTo({ top: 0, behavior: 'smooth' }),
-            !w,
-          )}
-          {nav(<History />, 'Dự án gần đây', () => D('recent'))}
-          {w && nav(<History />, 'Lịch sử dự án (Git)', () => D('git-history'))}
-          <div className="nav-label">Sản xuất</div>
-          {(Object.keys(names) as Studio[]).map((k) => {
-            const Icon = studioIcons[k]
-            return (
-              <div key={k}>
-                {nav(
-                  <Icon className={'ink ' + k} />,
-                  names[k],
-                  () => openStudio(k),
-                  !!w && mod === k,
-                )}
-              </div>
-            )
-          })}
-          {w && (
-            <>
-              <div className="nav-label">Cây dự án</div>
-              <div className="tree">
-                <div>
-                  <Folder size={14} />
-                  <strong>{w.project.title}</strong>
-                </div>
-                {w.project.chapters.map((ref) => (
-                  <div key={ref.id} className="tree-chapter">
-                    <button
-                      className={ref.id === cid ? 'sel' : ''}
-                      onClick={() => {
-                        C(ref.id)
-                        S('')
-                        Q('')
-                      }}
-                    >
-                      <FileText size={13} />
-                      {ref.title}
-                    </button>
-                    {ref.id === cid &&
-                      ch?.segments.map((s) => (
-                        <button
-                          key={s.id}
-                          className={
-                            'tree-segment ' + (s.id === segmentId ? 'sel' : '')
-                          }
-                          onClick={() => S(s.id)}
-                        >
-                          {s.title}
-                        </button>
-                      ))}
-                  </div>
-                ))}
-                {w.project.kind === 'Series' && (
-                  <button
-                    onClick={() => {
-                      const title = prompt(
-                        'Tên chương mới',
-                        'Chương ' + (w.project.chapters.length + 1),
-                      )
-                      if (title) run(() => command('add', { title }))
-                    }}
-                  >
-                    <Plus size={14} />
-                    Thêm chương
-                  </button>
-                )}
-              </div>
-            </>
-          )}
-          <div className="utilities">
-            <div className="nav-label">Công cụ</div>
-            {nav(<Cable />, 'Kết nối AI Agent', () => D('agents'))}
-            {nav(<Settings2 />, 'Cài đặt', () => D('settings'))}
-          </div>
-        </div>
-        <div className="local">
-          <span className="local-icon">
-            <Laptop size={17} />
-          </span>
-          <div>
-            <strong>Máy cục bộ</strong>
-            <small>
-              <i className={'dot ' + (home ? 'ok' : '')} />
-              {home ? 'Đang hoạt động' : 'Chưa kết nối'}
-            </small>
-          </div>
-        </div>
-      </aside>
-      <div className="shell">
-        <div className="menubar">
-          <button
-            className="icon"
-            aria-label="Ẩn hiện thanh bên"
-            onClick={() => L(!sidebar)}
-          >
-            <PanelLeft size={16} />
-          </button>
-          {Object.entries(entries).map(([key, items]) => (
-            <div className="menu" key={key}>
-              <button
-                className={menu === key ? 'sel' : ''}
-                onClick={() => U(menu === key ? '' : key)}
-              >
-                {key}
-              </button>
-              {menu === key && (
-                <div className="dropdown">
-                  {items.map(([t, f, off]) => (
-                    <button
-                      key={t}
-                      disabled={off}
-                      onClick={() => menuAction(f)}
-                    >
-                      {t}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          ))}
-          {menu && <div className="menu-backdrop" onClick={() => U('')} />}
-        </div>
-        <header className="breadcrumb">
-          <span>
-            <House size={15} /> <ChevronRight size={13} />{' '}
-            {w ? w.project.title : 'Không gian làm việc'}{' '}
-            <ChevronRight size={13} />{' '}
-            <strong>{w ? names[mod] : 'Tổng quan'}</strong>
-          </span>
-          <div className="top-right">
-            {busy > 0 && <LoaderCircle size={15} className="spin" />}
-            {w ? (
-              <>
-                <button
-                  className="icon"
-                  title="Lưu dự án"
-                  onClick={() => run(save)}
-                >
-                  <Save size={16} />
-                </button>
-                <button
-                  className="icon"
-                  title="Ẩn hiện trợ lý AI"
-                  onClick={() => G(!assist)}
-                >
-                  <PanelRightOpen size={16} />
-                </button>
-              </>
-            ) : (
-              <>
-                <span className="dot ok" />
-                Cục bộ
-              </>
-            )}
-          </div>
-        </header>
-        {w && desk ? (
-          <Context.Provider value={desk}>
-            <div
-              className="desk-main"
-              style={
-                {
-                  '--assistant-width': panelWidth + 'px',
-                } as React.CSSProperties
-              }
-            >
-              <div className="work-column">
-                <div className="studio-head">
-                  <div>
-                    <small>
-                      {w.project.kind} · {w.content.metadata.genre}
-                    </small>
-                    <h1>{names[mod]}</h1>
-                  </div>
-                  <select
-                    aria-label="Phân đoạn đang chọn"
-                    value={segmentId}
-                    onChange={(e) => S(e.target.value)}
-                  >
-                    <option value="">Toàn chương</option>
-                    {ch!.segments.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.title}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                {changed && (
-                  <div className="conflict">
-                    Tệp đã thay đổi trên đĩa.{' '}
-                    <button onClick={() => run(reload)}>Tải lại</button>
-                  </div>
-                )}
-                <div className="studio-scroll" key={mod + cid}>
-                  {mod === 'story' ? <Story /> : <Production />}
-                </div>
-                <Jobs />
-              </div>
-              {assist && (
-                <>
-                  <div
-                    className="panel-divider"
-                    role="separator"
-                    aria-orientation="vertical"
-                    aria-label="Chiều rộng trợ lý"
-                    aria-valuemin={200}
-                    aria-valuemax={470}
-                    aria-valuenow={panelWidth}
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-                        e.preventDefault()
-                        resizePanel(
-                          panelWidth + (e.key === 'ArrowLeft' ? 10 : -10),
-                        )
-                      }
-                    }}
-                    onPointerDown={(e) => {
-                      e.currentTarget.setPointerCapture(e.pointerId)
-                    }}
-                    onPointerMove={(e) => {
-                      if (e.currentTarget.hasPointerCapture(e.pointerId))
-                        resizePanel(window.innerWidth - e.clientX)
-                    }}
-                    onPointerUp={(e) =>
-                      e.currentTarget.releasePointerCapture(e.pointerId)
-                    }
-                  />
-                  <Assistant key={mod} />
-                </>
-              )}
-            </div>
-          </Context.Provider>
-        ) : (
-          <main className="main-scroll">
-            <Welcome
-              home={home}
-              create={() => run(() => create())}
-              open={() => run(() => open())}
-              recent={(p) => run(() => open(p))}
-              studio={openStudio}
-              sample={(s) => run(() => create(s))}
-            />
-          </main>
-        )}
-        <footer className="statusbar">
-          <span>
-            <i className={'dot ' + (home ? 'ok' : '')} />
-            {w
-              ? dirty
-                ? 'Có thay đổi chưa lưu'
-                : 'Đã lưu dự án'
-              : 'Chưa mở dự án'}
-          </span>
-          {w && w.git && (
-            <span
-              style={{ cursor: 'pointer' }}
-              onClick={() => D('git-history')}
-              title="Mở lịch sử dự án (Git cục bộ)"
-            >
-              {w.git.initialized
-                ? `Git: ${w.git.branch}${w.git.short_commit ? ' @ ' + w.git.short_commit : ''}${w.git.clean ? '' : ` · ${w.git.pending_count} chưa lưu mốc`}`
-                : 'Git: Chưa khởi tạo'}
-            </span>
-          )}
-          {w && w.outdated.length > 0 && (
-            <span>{w.outdated.length} tài nguyên cần cập nhật</span>
-          )}
-          <span>
-            <Monitor size={12} />
-            {home?.ffmpeg ? 'FFmpeg sẵn sàng' : 'FFmpeg'}
-            <i />
-            UTF-8
-          </span>
-        </footer>
-      </div>
+  const sharedOverlays = (
+    <>
       {toast &&
         createPortal(
           <div
@@ -965,6 +703,370 @@ export default function App() {
           ))}
         </Modal>
       )}
+    </>
+  )
+  if (uiMode === 'creator') {
+    return (
+      <>
+        {w && home ? (
+          <MovieWorkspace
+            home={home}
+            workspace={w}
+            chapterId={cid}
+            segmentId={segmentId}
+            tasks={tasks}
+            autoplayExport={autoplayExport}
+            onConsumeAutoplay={() => setAutoplayExport(false)}
+            onChangeChapter={(nextCid) => {
+              C(nextCid)
+              S('')
+            }}
+            onChangeSegment={S}
+            onBackHome={() => run(close)}
+            onWorkspaceUpdated={setW}
+            onSaveWorkspace={save}
+            onEditWorkspace={edit}
+            onStartTask={task}
+            onOpenSettings={() => D('settings')}
+            onOpenAgentSettings={() => D('agents')}
+            onSwitchExpert={(preferred) => switchMode('expert', preferred)}
+            onNotice={notify}
+          />
+        ) : home ? (
+          <CreatorHome
+            home={home}
+            busy={busy > 0}
+            onQuickStart={(title, idea, kind) =>
+              run(() => quickStartMovie(title, idea, kind))
+            }
+            onOpenFolder={() => run(() => open())}
+            onOpenRecent={(path, auto) => {
+              setAutoplayExport(Boolean(auto))
+              run(() => open(path))
+            }}
+            onStartSample={() => run(() => create('OneShot'))}
+            onOpenSettings={() => D('settings')}
+            onSwitchExpert={() => switchMode('expert')}
+          />
+        ) : (
+          <div className="cr-boot">
+            <LoaderCircle size={22} className="spin" />
+            <span>Đang khởi động AI Story Studio…</span>
+          </div>
+        )}
+        {sharedOverlays}
+      </>
+    )
+  }
+  return (
+    <div
+      className={
+        'app ' + (!sidebar ? 'collapsed ' : '') + (w ? 'project-mode' : '')
+      }
+    >
+      <aside className="sidebar">
+        <div className="brand">
+          <img src="/studio.svg" alt="" />
+          <strong>
+            AI Story <b>Studio</b>
+          </strong>
+        </div>
+        <div className="side-nav">
+          <div className="nav-label">Không gian làm việc</div>
+          {nav(
+            <LayoutDashboard />,
+            w ? 'Dự án hiện tại' : 'Tổng quan',
+            () =>
+              w
+                ? M('story')
+                : document
+                    .querySelector('.main-scroll')
+                    ?.scrollTo({ top: 0, behavior: 'smooth' }),
+            !w,
+          )}
+          {nav(<History />, 'Dự án gần đây', () => D('recent'))}
+          {w && nav(<History />, 'Lịch sử dự án (Git)', () => D('git-history'))}
+          <div className="nav-label">Sản xuất</div>
+          {(Object.keys(names) as Studio[]).map((k) => {
+            const Icon = studioIcons[k]
+            return (
+              <div key={k}>
+                {nav(
+                  <Icon className={'ink ' + k} />,
+                  names[k],
+                  () => openStudio(k),
+                  !!w && mod === k,
+                )}
+              </div>
+            )
+          })}
+          {w && (
+            <>
+              <div className="nav-label">Cây dự án</div>
+              <div className="tree">
+                <div>
+                  <Folder size={14} />
+                  <strong>{w.project.title}</strong>
+                </div>
+                {w.project.chapters.map((ref) => (
+                  <div key={ref.id} className="tree-chapter">
+                    <button
+                      className={ref.id === cid ? 'sel' : ''}
+                      onClick={() => {
+                        C(ref.id)
+                        S('')
+                        Q('')
+                      }}
+                    >
+                      <FileText size={13} />
+                      {ref.title}
+                    </button>
+                    {ref.id === cid &&
+                      ch?.segments.map((s) => (
+                        <button
+                          key={s.id}
+                          className={
+                            'tree-segment ' + (s.id === segmentId ? 'sel' : '')
+                          }
+                          onClick={() => S(s.id)}
+                        >
+                          {s.title}
+                        </button>
+                      ))}
+                  </div>
+                ))}
+                {w.project.kind === 'Series' && (
+                  <button
+                    onClick={() => {
+                      const title = prompt(
+                        'Tên chương mới',
+                        'Chương ' + (w.project.chapters.length + 1),
+                      )
+                      if (title) run(() => command('add', { title }))
+                    }}
+                  >
+                    <Plus size={14} />
+                    Thêm chương
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+          <div className="utilities">
+            <div className="nav-label">Công cụ</div>
+            {nav(<Cable />, 'Kết nối AI Agent', () => D('agents'))}
+            {nav(<Settings2 />, 'Cài đặt', () => D('settings'))}
+          </div>
+        </div>
+        <div className="local">
+          <span className="local-icon">
+            <Laptop size={17} />
+          </span>
+          <div>
+            <strong>Máy cục bộ</strong>
+            <small>
+              <i className={'dot ' + (home ? 'ok' : '')} />
+              {home ? 'Đang hoạt động' : 'Chưa kết nối'}
+            </small>
+          </div>
+        </div>
+      </aside>
+      <div className="shell">
+        <div className="menubar">
+          <button
+            className="icon"
+            aria-label="Ẩn hiện thanh bên"
+            onClick={() => L(!sidebar)}
+          >
+            <PanelLeft size={16} />
+          </button>
+          {Object.entries(entries).map(([key, items]) => (
+            <div className="menu" key={key}>
+              <button
+                className={menu === key ? 'sel' : ''}
+                onClick={() => U(menu === key ? '' : key)}
+              >
+                {key}
+              </button>
+              {menu === key && (
+                <div className="dropdown">
+                  {items.map(([t, f, off]) => (
+                    <button
+                      key={t}
+                      disabled={off}
+                      onClick={() => menuAction(f)}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+          {menu && <div className="menu-backdrop" onClick={() => U('')} />}
+        </div>
+        <header className="breadcrumb">
+          <span>
+            <House size={15} /> <ChevronRight size={13} />{' '}
+            {w ? w.project.title : 'Không gian làm việc'}{' '}
+            <ChevronRight size={13} />{' '}
+            <strong>{w ? names[mod] : 'Tổng quan'}</strong>
+          </span>
+          <div className="top-right">
+            <button
+              className="cr-return-pill"
+              onClick={() => switchMode('creator')}
+              title="Quay lại giao diện Xưởng phim gọn nhẹ"
+            >
+              Quay lại Xưởng phim
+            </button>
+            {busy > 0 && <LoaderCircle size={15} className="spin" />}
+            {w ? (
+              <>
+                <button
+                  className="icon"
+                  title="Lưu dự án"
+                  onClick={() => run(save)}
+                >
+                  <Save size={16} />
+                </button>
+                <button
+                  className="icon"
+                  title="Ẩn hiện trợ lý AI"
+                  onClick={() => G(!assist)}
+                >
+                  <PanelRightOpen size={16} />
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="dot ok" />
+                Cục bộ
+              </>
+            )}
+          </div>
+        </header>
+        {w && desk ? (
+          <Context.Provider value={desk}>
+            <div
+              className="desk-main"
+              style={
+                {
+                  '--assistant-width': panelWidth + 'px',
+                } as React.CSSProperties
+              }
+            >
+              <div className="work-column">
+                <div className="studio-head">
+                  <div>
+                    <small>
+                      {w.project.kind} · {w.content.metadata.genre}
+                    </small>
+                    <h1>{names[mod]}</h1>
+                  </div>
+                  <select
+                    aria-label="Phân đoạn đang chọn"
+                    value={segmentId}
+                    onChange={(e) => S(e.target.value)}
+                  >
+                    <option value="">Toàn chương</option>
+                    {ch!.segments.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {changed && (
+                  <div className="conflict">
+                    Tệp đã thay đổi trên đĩa.{' '}
+                    <button onClick={() => run(reload)}>Tải lại</button>
+                  </div>
+                )}
+                <div className="studio-scroll" key={mod + cid}>
+                  {mod === 'story' ? <Story /> : <Production />}
+                </div>
+                <Jobs />
+              </div>
+              {assist && (
+                <>
+                  <div
+                    className="panel-divider"
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label="Chiều rộng trợ lý"
+                    aria-valuemin={200}
+                    aria-valuemax={470}
+                    aria-valuenow={panelWidth}
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                        e.preventDefault()
+                        resizePanel(
+                          panelWidth + (e.key === 'ArrowLeft' ? 10 : -10),
+                        )
+                      }
+                    }}
+                    onPointerDown={(e) => {
+                      e.currentTarget.setPointerCapture(e.pointerId)
+                    }}
+                    onPointerMove={(e) => {
+                      if (e.currentTarget.hasPointerCapture(e.pointerId))
+                        resizePanel(window.innerWidth - e.clientX)
+                    }}
+                    onPointerUp={(e) =>
+                      e.currentTarget.releasePointerCapture(e.pointerId)
+                    }
+                  />
+                  <Assistant key={mod} />
+                </>
+              )}
+            </div>
+          </Context.Provider>
+        ) : (
+          <main className="main-scroll">
+            <Welcome
+              home={home}
+              create={() => run(() => create())}
+              open={() => run(() => open())}
+              recent={(p) => run(() => open(p))}
+              studio={openStudio}
+              sample={(s) => run(() => create(s))}
+            />
+          </main>
+        )}
+        <footer className="statusbar">
+          <span>
+            <i className={'dot ' + (home ? 'ok' : '')} />
+            {w
+              ? dirty
+                ? 'Có thay đổi chưa lưu'
+                : 'Đã lưu dự án'
+              : 'Chưa mở dự án'}
+          </span>
+          {w && w.git && (
+            <span
+              style={{ cursor: 'pointer' }}
+              onClick={() => D('git-history')}
+              title="Mở lịch sử dự án (Git cục bộ)"
+            >
+              {w.git.initialized
+                ? `Git: ${w.git.branch}${w.git.short_commit ? ' @ ' + w.git.short_commit : ''}${w.git.clean ? '' : ` · ${w.git.pending_count} chưa lưu mốc`}`
+                : 'Git: Chưa khởi tạo'}
+            </span>
+          )}
+          {w && w.outdated.length > 0 && (
+            <span>{w.outdated.length} tài nguyên cần cập nhật</span>
+          )}
+          <span>
+            <Monitor size={12} />
+            {home?.ffmpeg ? 'FFmpeg sẵn sàng' : 'FFmpeg'}
+            <i />
+            UTF-8
+          </span>
+        </footer>
+      </div>
+      {sharedOverlays}
     </div>
   )
 }

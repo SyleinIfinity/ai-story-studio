@@ -152,8 +152,7 @@ def image(job, path, prompt, refs):
 def check_agy_quota():
     try:
         quota = agents.agy_quota()
-        windows = [q for q in quota if q["group"] == "Gemini Models"]
-        if windows and all(0.05 <= q["remaining"] <= 1 for q in windows):
+        if agents.agy_allowance_ready(quota, "gemini"):
             return
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         pass

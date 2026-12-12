@@ -23,6 +23,7 @@ import {
   duration,
   effects,
   api,
+  isActiveTake,
   mediaUrl,
   tracks,
   uid,
@@ -1208,7 +1209,7 @@ function VoiceDirectionPanel({ sid }: { sid: string }) {
             t.result?.asset_id,
         )
         const existingAudio = d.w.content.assets
-          .filter((a) => a.kind === 'audio' && a.line_id === l.id)
+          .filter((a) => a.kind === 'audio' && a.line_id === l.id && isActiveTake(a))
           .at(-1)
         return (
           <details className="row-detail" key={l.id}>
